@@ -1,0 +1,75 @@
+name: Build Linux Binary (VPS / Pterodactyl)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract patches.tar.gz if patches folder missing
+        run: |
+          if [ ! -d "patches/azalea" ] && [ -f "patches.tar.gz" ]; then
+            tar -xzf patches.tar.gz
+          fi
+          ls -la patches/
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config
+
+      - name: Install Rust Nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build release binary
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+        run: cargo build --release
+
+      - name: Verify binary
+        run: |
+          chmod +x target/release/luckyvn-alpha-bot
+          ls -lh target/release/luckyvn-alpha-bot
+          ldd target/release/luckyvn-alpha-bot || true
+
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luckyvn-alpha-bot-linux
+          path: target/release/luckyvn-alpha-bot
+
+      - name: Publish to GitHub Release (latest)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest target/release/luckyvn-alpha-bot --clobber
+          else
+            gh release create latest target/release/luckyvn-alpha-bot \
+              --title "LuckyVN Manager Latest Linux Build" \
+              --notes "Prebuilt standalone Linux x86_64 binary for VPS / Pterodactyl Rust containers."
+          fi
