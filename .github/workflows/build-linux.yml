@@ -47,7 +47,11 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
-        run: cargo build --release
+        run: |
+          rm -f target/release/luckyvn-alpha-bot target/release/luckyvn-alpha-bot.d
+          rm -rf target/release/deps/luckyvn_alpha_bot* target/release/.fingerprint/luckyvn-alpha-bot*
+          touch src/main.rs src/auth.rs src/web.rs src/bot.rs web/index.html
+          cargo build --release
 
       - name: Verify binary
         run: |
@@ -62,7 +66,6 @@ jobs:
           path: target/release/luckyvn-alpha-bot
 
       - name: Publish to GitHub Release (latest)
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
