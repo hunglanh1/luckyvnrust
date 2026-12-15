@@ -15,7 +15,7 @@ use tokio::{
 use crate::{
     auth::{
         AppHub, DEVICE_COOKIE_NAME, DiscordOAuthConfig, GlobalRegistryPayload, SESSION_COOKIE_NAME,
-        ServerModeConfig, SyncConfigUpdateReq, detect_machine_lan_ip, is_owner_admin,
+        ServerModeConfig, SyncConfigUpdateReq, detect_machine_lan_ip, is_web_user_admin,
     },
     bot::{
         AccountConfig, BossFarmStartReq, BossFarmStopReq, BotManager, BroadcastMsg,
@@ -598,14 +598,14 @@ async fn handle_connection(stream: TcpStream, hub: Arc<AppHub>) -> std::io::Resu
     }
 
     // ------------------------------------------------------------------------
-    // ADMIN MANAGEMENT ROUTES (ONLY @realheung_ • ID 903536141083488306)
+    // ADMIN MANAGEMENT ROUTES (@realheung_, @dino9632)
     // ------------------------------------------------------------------------
     if path.starts_with("/api/admin/") {
-        if !is_owner_admin(&user.discord_id) {
+        if !is_web_user_admin(&user) {
             return write_json(
                 &mut stream,
                 "403 Forbidden",
-                &json!({ "ok": false, "error": "Chỉ tài khoản Discord @realheung_ mới có quyền quản trị viên." }),
+                &json!({ "ok": false, "error": "Chỉ tài khoản quản trị viên mới có quyền truy cập." }),
             )
             .await;
         }
@@ -832,9 +832,7 @@ async fn handle_connection(stream: TcpStream, hub: Arc<AppHub>) -> std::io::Resu
     // ------------------------------------------------------------------------
     let manager = hub.manager_for_user(&user.discord_id);
     manager.set_auto_daily_enabled(lic_eval.allow_daily);
-    if !lic_eval.allow_chat_event {
-        manager.set_hidden_chat_event_enabled(false);
-    }
+    manager.set_hidden_chat_event_enabled(lic_eval.allow_chat_event);
 
     match (method, path) {
         ("GET", "/api/state") => {
@@ -1292,6 +1290,15 @@ async fn handle_connection(stream: TcpStream, hub: Arc<AppHub>) -> std::io::Resu
             },
             Err(err) => write_err(&mut stream, format!("JSON không hợp lệ: {err}")).await,
         },
+        ("POST", "/api/collect/stop") => {
+            let ids = serde_json::from_slice::<IdsReq>(&body)
+                .map(|r| r.ids)
+                .unwrap_or_default();
+            match manager.stop_collect(ids) {
+                Ok(count) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "count": count })).await,
+                Err(err) => write_err(&mut stream, err).await,
+            }
+        }
         ("POST", "/api/collect/scan") => match serde_json::from_slice::<ScanCollectReq>(&body) {
             Ok(req) => match manager.scan_collect_items(req).await {
                 Ok(items) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "items": items })).await,
@@ -1338,10 +1345,15 @@ async fn handle_connection(stream: TcpStream, hub: Arc<AppHub>) -> std::io::Resu
             Err(err) => write_err(&mut stream, err).await,
         },
         ("POST", "/api/settings") => match serde_json::from_slice::<GlobalSettings>(&body) {
-            Ok(settings) => match manager.update_settings(settings) {
-                Ok(saved) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "settings": saved })).await,
-                Err(err) => write_err(&mut stream, err).await,
-            },
+            Ok(mut settings) => {
+                if !lic_eval.allow_chat_event {
+                    settings.chat_event_account_id = manager.get_settings().chat_event_account_id;
+                }
+                match manager.update_settings(settings) {
+                    Ok(saved) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "settings": saved })).await,
+                    Err(err) => write_err(&mut stream, err).await,
+                }
+            }
             Err(err) => write_err(&mut stream, format!("JSON không hợp lệ: {err}")).await,
         },
         ("POST", "/api/logs/clear") => {

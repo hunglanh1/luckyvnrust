@@ -197,6 +197,10 @@ pub struct FarmSettings {
     pub auto_chase: bool,
     #[serde(default = "default_farm_chase_range")]
     pub chase_range: f64,
+    #[serde(default = "default_true")]
+    pub boss_auto_chase: bool,
+    #[serde(default = "default_boss_chase_range")]
+    pub boss_chase_range: f64,
     #[serde(default)]
     pub auto_skill: bool,
     #[serde(default = "default_farm_skill_cooldown")]
@@ -223,6 +227,9 @@ fn default_farm_priority() -> String {
 fn default_farm_chase_range() -> f64 {
     12.0
 }
+fn default_boss_chase_range() -> f64 {
+    36.0
+}
 fn default_farm_skill_cooldown() -> f64 {
     12.0
 }
@@ -244,6 +251,8 @@ impl Default for FarmSettings {
             priority: default_farm_priority(),
             auto_chase: false,
             chase_range: default_farm_chase_range(),
+            boss_auto_chase: true,
+            boss_chase_range: default_boss_chase_range(),
             auto_skill: false,
             skill_cooldown_secs: default_farm_skill_cooldown(),
             skill_range: default_farm_skill_range(),
@@ -608,6 +617,10 @@ fn default_hoisuc_interval_mins() -> u64 {
     30
 }
 
+fn default_chat_event_account_id() -> String {
+    "__auto__".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GlobalSettings {
     pub host: String,
@@ -628,6 +641,8 @@ pub struct GlobalSettings {
     pub watchdog_enabled: bool,
     pub watchdog_interval_secs: u64,
     pub watchdog_max_distance: f64,
+    #[serde(default = "default_chat_event_account_id")]
+    pub chat_event_account_id: String,
     #[serde(default)]
     pub farm: FarmSettings,
     #[serde(default)]
@@ -654,6 +669,7 @@ impl Default for GlobalSettings {
             watchdog_enabled: true,
             watchdog_interval_secs: 10,
             watchdog_max_distance: 6.0,
+            chat_event_account_id: default_chat_event_account_id(),
             farm: FarmSettings::default(),
             mine: MineSettings::default(),
             tasks: TaskSettings::default(),
@@ -1848,6 +1864,7 @@ pub struct BotManager {
     reforge_active: Mutex<HashMap<String, EnchantActiveStatusDto>>,
     auto_daily_enabled: AtomicBool,
     hidden_chat_event_enabled: AtomicBool,
+    last_global_chat_event: Mutex<Option<(String, Instant)>>,
 }
 
 impl BotManager {
@@ -1868,6 +1885,7 @@ impl BotManager {
             reforge_active: Mutex::new(HashMap::new()),
             auto_daily_enabled: AtomicBool::new(true),
             hidden_chat_event_enabled: AtomicBool::new(false),
+            last_global_chat_event: Mutex::new(None),
         })
     }
 
@@ -1894,6 +1912,7 @@ impl BotManager {
             reforge_active: Mutex::new(HashMap::new()),
             auto_daily_enabled: AtomicBool::new(true),
             hidden_chat_event_enabled: AtomicBool::new(false),
+            last_global_chat_event: Mutex::new(None),
         })
     }
 
@@ -1912,6 +1931,34 @@ impl BotManager {
 
     pub fn is_hidden_chat_event_enabled(&self) -> bool {
         self.hidden_chat_event_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn try_claim_chat_event(&self, account_id: &str, phrase: &str) -> bool {
+        if !self.is_hidden_chat_event_enabled() {
+            return false;
+        }
+        let selected = self
+            .store
+            .lock()
+            .settings
+            .chat_event_account_id
+            .trim()
+            .to_string();
+        if selected.is_empty() {
+            return false;
+        }
+        if selected != "__auto__" && selected != account_id {
+            return false;
+        }
+        let mut guard = self.last_global_chat_event.lock();
+        if let Some((ref prev, at)) = *guard
+            && prev == phrase
+            && at.elapsed() < Duration::from_secs(15)
+        {
+            return false;
+        }
+        *guard = Some((phrase.to_string(), Instant::now()));
+        true
     }
 
     pub fn quick_counts(&self) -> (usize, usize) {
@@ -2006,7 +2053,7 @@ impl BotManager {
             .cloned()
     }
 
-    fn get_settings(&self) -> GlobalSettings {
+    pub fn get_settings(&self) -> GlobalSettings {
         self.store.lock().settings.clone()
     }
 
@@ -3055,6 +3102,7 @@ impl BotManager {
         farm.attacks_per_sec = farm.attacks_per_sec.clamp(0.5, 20.0);
         farm.max_targets_per_tick = farm.max_targets_per_tick.clamp(1, 5);
         farm.chase_range = farm.chase_range.clamp(4.0, 32.0);
+        farm.boss_chase_range = farm.boss_chase_range.clamp(4.0, 36.0);
         farm.skill_cooldown_secs = farm.skill_cooldown_secs.clamp(1.0, 120.0);
         farm.skill_range = farm.skill_range.clamp(2.0, 32.0);
         farm.target_filter = farm.target_filter.trim().to_string();
@@ -3289,6 +3337,10 @@ impl BotManager {
             updated += 1;
             if enabled {
                 if let Ok((client, runner, session_id, username)) = self.active_client(id) {
+                    let was_server_ac = {
+                        let rt = runner.inner.lock();
+                        rt.autoclick_sent && !rt.autoclick_need_block
+                    };
                     runner.halt_all_movement_and_loops();
                     self.log_acc(
                         id,
@@ -3296,7 +3348,13 @@ impl BotManager {
                         "success",
                         "Đã BẬT Nuker — đi tới tọa độ và đào toàn bộ block xung quanh (trừ block dưới chân)!",
                     );
-                    start_mine_nuker(client, Arc::clone(self), runner, session_id, true);
+                    start_mine_nuker(
+                        client,
+                        Arc::clone(self),
+                        runner,
+                        session_id,
+                        Some(was_server_ac),
+                    );
                 }
             } else {
                 let runner_opt = self.runners.lock().get(id).cloned();
@@ -3381,7 +3439,7 @@ impl BotManager {
                     "system",
                     "Kích hoạt Nuker ngay: di chuyển tới tọa độ và đào tất cả block xung quanh trừ block dưới chân...",
                 );
-                start_mine_nuker(client, Arc::clone(self), runner, session_id, true);
+                start_mine_nuker(client, Arc::clone(self), runner, session_id, None);
                 started += 1;
             }
         }
@@ -3623,8 +3681,12 @@ impl BotManager {
         if settings.watchdog_interval_secs < 3 {
             settings.watchdog_interval_secs = 3;
         }
+        settings.chat_event_account_id = settings.chat_event_account_id.trim().to_string();
         {
             let mut store = self.store.lock();
+            if !self.is_hidden_chat_event_enabled() {
+                settings.chat_event_account_id = store.settings.chat_event_account_id.clone();
+            }
             store.settings = settings.clone();
             store.save()?;
         }
@@ -4915,20 +4977,100 @@ impl BotManager {
         );
         let mgr = Arc::clone(self);
         let stagger = req.stagger_ms;
-        tokio::spawn(async move {
-            for (idx, (_, client, runner, session_id, _)) in launched.into_iter().enumerate() {
-                if idx > 0 && stagger > 0 {
-                    sleep(Duration::from_millis(stagger)).await;
+        for (idx, (_, client, runner, session_id, _)) in launched.into_iter().enumerate() {
+            runner.task_cancelled.store(false, Ordering::SeqCst);
+            {
+                let mut rt = runner.inner.lock();
+                if rt.session_id == session_id {
+                    rt.phase = "collecting".to_string();
                 }
-                let mgr_c = Arc::clone(&mgr);
-                let req_c = req.clone();
-                tokio::spawn(async move {
-                    gom_do_account(client, mgr_c, runner, session_id, req_c).await;
-                });
             }
-        });
+            let mgr_c = Arc::clone(&mgr);
+            let rnr_c = Arc::clone(&runner);
+            let req_c = req.clone();
+            let delay_ms = stagger.saturating_mul(idx as u64);
+            runner.spawn_flow_task(async move {
+                if delay_ms > 0 {
+                    let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                    while Instant::now() < deadline {
+                        if !rnr_c.is_session_valid(&client, session_id)
+                            || rnr_c.is_task_cancelled()
+                        {
+                            return;
+                        }
+                        sleep(Duration::from_millis(80)).await;
+                    }
+                }
+                gom_do_account(client, mgr_c, rnr_c, session_id, req_c).await;
+            });
+        }
+        self.emit_state();
 
         Ok(count)
+    }
+
+    pub fn stop_collect(self: &Arc<Self>, ids: Vec<String>) -> Result<usize, String> {
+        let target_ids: Vec<String> = if ids.is_empty() {
+            self.store.lock().accounts.iter().map(|a| a.id.clone()).collect()
+        } else {
+            ids
+        };
+
+        let mut stopped = 0usize;
+        for id in target_ids {
+            let Some(runner) = self.runners.lock().get(&id).cloned() else {
+                continue;
+            };
+            let (is_collecting, client_opt, session_id) = {
+                let rt = runner.inner.lock();
+                (
+                    rt.phase == "collecting",
+                    rt.client.clone(),
+                    rt.session_id,
+                )
+            };
+            if !is_collecting {
+                continue;
+            }
+            stopped += 1;
+            runner.task_cancelled.store(true, Ordering::SeqCst);
+            runner.cancel_nav();
+            runner.abort_flow_task();
+            {
+                let mut rt = runner.inner.lock();
+                if rt.session_id == session_id {
+                    rt.dang_thuc_thi_vao_dao = false;
+                    rt.phase = "online".to_string();
+                }
+            }
+            if let Some(client) = client_opt
+                && client.logged_in()
+            {
+                safe_force_stop_pathfinding(&client);
+                client.walk(WalkDirection::None);
+                disable_sprint(&client);
+                let h = client.get_inventory();
+                if h.id() != 0 {
+                    h.close();
+                }
+                if let Some(acc) = self.get_account(&id) {
+                    self.log_acc(
+                        &id,
+                        &acc.username,
+                        "warn",
+                        "⏹ Đã TẮT Gom đồ — tự động đưa bot quay lại vị trí cũ...",
+                    );
+                }
+                let mgr = Arc::clone(self);
+                let rnr = Arc::clone(&runner);
+                runner.spawn_flow_task(async move {
+                    rnr.task_cancelled.store(false, Ordering::SeqCst);
+                    return_bot_after_collect(client, mgr, rnr, session_id, None, None).await;
+                });
+            }
+        }
+        self.emit_state();
+        Ok(stopped)
     }
 
     pub async fn scan_collect_items(&self, req: ScanCollectReq) -> Result<Vec<ScannedItemDto>, String> {
@@ -5168,14 +5310,15 @@ impl Default for AzaleaState {
 fn block_duoi_chan(bot: &Client) -> Option<BlockPos> {
     let pos = bot.position();
     let bx = pos.x.floor() as i32;
-    let by = pos.y.floor() as i32;
+    let stand_y = (pos.y - 0.05).floor() as i32;
     let bz = pos.z.floor() as i32;
     let world = bot.world();
     let guard = world.read();
-    for dy in 1..=2 {
-        let block_pos = BlockPos::new(bx, by - dy, bz);
+    for dy in 0..=1 {
+        let block_pos = BlockPos::new(bx, stand_y - dy, bz);
         if let Some(state) = guard.get_block_state(block_pos)
             && state != azalea::block::BlockState::AIR
+            && !state.is_air()
         {
             return Some(block_pos);
         }
@@ -6953,10 +7096,17 @@ fn start_position_watchdog(bot: Client, manager: Arc<BotManager>, runner: Arc<Ac
                 } else {
                     2.0
                 }
+            } else if phase == "nuker" && has_nuker_task {
+                2.5
             } else {
                 1.2
             };
-            let within_drift_tol = horiz <= drift_tol && dy <= 2.2;
+            let dy_drift_tol = if phase == "nuker" && has_nuker_task {
+                4.5
+            } else {
+                2.2
+            };
+            let within_drift_tol = horiz <= drift_tol && dy <= dy_drift_tol;
             let sudden_teleport = last_pos.is_some_and(|prev| prev.distance_to(pos) > 12.0);
             let on_wrong_map_sanh = map.id != "map1" && is_on_map1_spawn_platform(pos);
             let is_small_same_map_drift =
@@ -7118,8 +7268,9 @@ fn start_position_watchdog(bot: Client, manager: Arc<BotManager>, runner: Arc<Ac
                     if acc.farm_mode {
                         phase == "mob_farming" && has_killaura_task
                     } else if acc.nuker_mode {
-                        (phase == "nuker" && has_nuker_task)
-                            || (phase == "farming" && autoclick_sent && has_mine_tool_task)
+                        has_nuker_task
+                            && (phase == "nuker"
+                                || (phase == "farming" && autoclick_sent && has_mine_tool_task))
                     } else {
                         phase == "farming" && autoclick_sent && has_mine_tool_task
                     }
@@ -7220,7 +7371,7 @@ async fn execute_map_operation(
                 Arc::clone(&manager),
                 Arc::clone(&runner),
                 session_id,
-                true,
+                None,
             );
         } else {
             gui_autoclick_an_toan(&bot, &manager, &runner, session_id).await;
@@ -7429,15 +7580,6 @@ fn trigger_death_recovery(
         }
         vao_dao_with_opts(bot, manager, runner, sid, true).await;
     });
-}
-
-async fn vao_dao(
-    bot: Client,
-    manager: Arc<BotManager>,
-    runner: Arc<AccountRunner>,
-    session_id: u64,
-) {
-    vao_dao_with_opts(bot, manager, runner, session_id, false).await;
 }
 
 /// Waits reactively for a server teleport (position change > 3.5m) AND waits only until
@@ -9326,6 +9468,198 @@ async fn di_vao_khu_afk(
     true
 }
 
+/// Cleanly returns the bot from the Collect / AFK zone back to its exact previous map & mode
+/// WITHOUT wandering randomly:
+/// - Resumes Farm Boss if `saved_boss_map` was active before collecting.
+/// - For AFK accounts, walks directly back to the AFK spot inside the AFK zone (no unnecessary warp).
+/// - For Lobby accounts, uses `/spawn` to return cleanly to Map 1 Sảnh.
+/// - For Mine / Farm Mob accounts, ALWAYS exits the AFK zone via `/spawn` first, then calls
+///   `vao_dao_with_opts(..., force_rewarp = true)` so it warps straight back to the exact old spot!
+async fn return_bot_after_collect(
+    bot: Client,
+    manager: Arc<BotManager>,
+    runner: Arc<AccountRunner>,
+    session_id: u64,
+    saved_boss_map: Option<String>,
+    collect_pos: Option<Coord>,
+) {
+    if !runner.is_session_valid(&bot, session_id) {
+        return;
+    }
+    let Some(acc) = manager.get_account(&runner.account_id) else {
+        return;
+    };
+
+    stop_pathfinding_clean(&bot).await;
+    bot.walk(WalkDirection::None);
+    disable_sprint(&bot);
+    let h = bot.get_inventory();
+    if h.id() != 0 {
+        h.close();
+        sleep(Duration::from_millis(220)).await;
+    }
+
+    let collect_vec = collect_pos
+        .unwrap_or(Coord::new(5037.56, 50.0, 4969.34))
+        .to_vec3();
+    let in_afk_zone_now = |p: Vec3| p.distance_to(collect_vec) < 350.0 || p.x > 4000.0;
+
+    // Case 1: Account was running Farm Boss before collecting -> exit AFK via /spawn and resume Boss Farm!
+    if let Some(boss_id) = saved_boss_map
+        && let Some(route) = boss_farm_route_for_map(&boss_id)
+    {
+        if in_afk_zone_now(bot.position()) {
+            for _ in 0..2 {
+                if !runner.is_session_valid(&bot, session_id) {
+                    return;
+                }
+                let _ = return_to_sanh_via_spawn(
+                    &bot,
+                    &manager,
+                    &runner,
+                    session_id,
+                    &acc.id,
+                    &acc.username,
+                    "Rời khu AFK quay lại Farm Boss",
+                )
+                .await;
+                if !in_afk_zone_now(bot.position()) {
+                    break;
+                }
+                sleep(Duration::from_millis(700)).await;
+            }
+        }
+        {
+            let mut rt = runner.inner.lock();
+            if rt.session_id == session_id {
+                rt.dang_thuc_thi_vao_dao = false;
+            }
+        }
+        manager.log_acc(
+            &acc.id,
+            &acc.username,
+            "system",
+            format!("Gom đồ xong — tự động quay lại Farm Boss {}...", boss_id.to_uppercase()),
+        );
+        spawn_boss_farm_task(bot, manager, runner, session_id, route);
+        return;
+    }
+
+    let return_map = manager.get_map_for_account(&acc);
+    if !return_map.released {
+        let mut rt = runner.inner.lock();
+        if rt.session_id == session_id {
+            rt.dang_thuc_thi_vao_dao = false;
+            rt.phase = "online".to_string();
+        }
+        drop(rt);
+        manager.emit_state();
+        return;
+    }
+
+    // Case 2: AFK account -> stay inside AFK zone and walk cleanly back to the AFK spot!
+    if return_map.mode == "afk" {
+        manager.log_acc(
+            &acc.id,
+            &acc.username,
+            "system",
+            format!("Gom đồ xong — quay lại vị trí AFK [{}]...", return_map.name),
+        );
+        start_auto_hoisuc_loop(bot.clone(), Arc::clone(&manager), Arc::clone(&runner), session_id);
+        start_auto_pv_deposit_loop(bot.clone(), Arc::clone(&manager), Arc::clone(&runner), session_id);
+        di_vao_khu_afk(&bot, &manager, &runner, session_id, &return_map).await;
+        {
+            let mut rt = runner.inner.lock();
+            if rt.session_id == session_id {
+                rt.dang_thuc_thi_vao_dao = false;
+            }
+        }
+        manager.emit_state();
+        return;
+    }
+
+    // Case 3: Lobby (Sảnh) account -> /spawn back to Sảnh and stand still!
+    if return_map.mode == "lobby" {
+        manager.log_acc(
+            &acc.id,
+            &acc.username,
+            "system",
+            "Gom đồ xong — dùng /spawn quay lại Sảnh Map 1...",
+        );
+        let _ = return_to_sanh_via_spawn(
+            &bot,
+            &manager,
+            &runner,
+            session_id,
+            &acc.id,
+            &acc.username,
+            "Quay lại Sảnh sau khi gom đồ",
+        )
+        .await;
+        stop_pathfinding_clean(&bot).await;
+        {
+            let mut rt = runner.inner.lock();
+            if rt.session_id == session_id {
+                rt.dang_thuc_thi_vao_dao = false;
+                rt.warp_selected = true;
+                rt.phase = "online".to_string();
+            }
+        }
+        manager.emit_state();
+        start_anti_afk(bot, manager, runner, session_id);
+        return;
+    }
+
+    // Case 4: Mine / Farm Mob account -> ALWAYS exit AFK zone via /spawn FIRST so /warps works
+    // reliably and bot NEVER tries to walk across the AFK island!
+    manager.log_acc(
+        &acc.id,
+        &acc.username,
+        "system",
+        format!(
+            "Gom đồ xong — rời khu AFK và warp quay lại [{}] tiếp tục hoạt động cũ...",
+            return_map.name
+        ),
+    );
+    if in_afk_zone_now(bot.position()) {
+        for _ in 0..2 {
+            if !runner.is_session_valid(&bot, session_id) {
+                return;
+            }
+            let _ = return_to_sanh_via_spawn(
+                &bot,
+                &manager,
+                &runner,
+                session_id,
+                &acc.id,
+                &acc.username,
+                "Rời khu AFK về Map 1",
+            )
+            .await;
+            if !in_afk_zone_now(bot.position()) {
+                break;
+            }
+            sleep(Duration::from_millis(750)).await;
+        }
+    }
+
+    if !runner.is_session_valid(&bot, session_id) {
+        return;
+    }
+
+    // Hand off directly to `vao_dao_with_opts(..., force_rewarp = true)` with zero idle gap!
+    {
+        let mut rt = runner.inner.lock();
+        if rt.session_id == session_id {
+            rt.dang_thuc_thi_vao_dao = false;
+            rt.warp_selected = false;
+            rt.waiting_for_warp_menu = false;
+            rt.phase = "warping".to_string();
+        }
+    }
+    vao_dao_with_opts(bot, manager, runner, session_id, true).await;
+}
+
 async fn gom_do_account(
     bot: Client,
     manager: Arc<BotManager>,
@@ -9338,7 +9672,7 @@ async fn gom_do_account(
     };
 
     runner.cancel_nav();
-    let was_server_ac = {
+    let (was_server_ac, saved_boss_map) = {
         let mut rt = runner.inner.lock();
         if runner.is_shutting_down() || !bot.logged_in() || rt.session_id != session_id {
             return;
@@ -9359,13 +9693,14 @@ async fn gom_do_account(
             h.abort();
         }
         let prev_ac = rt.autoclick_sent && !rt.autoclick_need_block;
+        let prev_boss = rt.boss_farm_map.take();
         rt.afk_entered_at = None;
         rt.watching_autoclick_chat = false;
         rt.dang_thuc_thi_vao_dao = true;
         rt.waiting_for_warp_menu = false;
         rt.autoclick_sent = false;
         rt.phase = "collecting".to_string();
-        prev_ac
+        (prev_ac, prev_boss)
     };
     stop_pathfinding_clean(&bot).await;
     if was_server_ac && runner.is_session_valid(&bot, session_id) {
@@ -9393,7 +9728,10 @@ async fn gom_do_account(
         if is_at_hub(bot.position()) {
             let entered_cluster =
                 ensure_in_boxmining_cluster(&bot, &manager, &runner, session_id, true).await;
-            if !entered_cluster || !runner.is_session_valid(&bot, session_id) {
+            if !entered_cluster
+                || !runner.is_session_valid(&bot, session_id)
+                || runner.is_task_cancelled()
+            {
                 manager.log_acc(
                     &acc.id,
                     &acc.username,
@@ -9410,7 +9748,7 @@ async fn gom_do_account(
         let mut entered_afk = false;
 
         for portal_try in 1..=2u8 {
-            if !runner.is_session_valid(&bot, session_id) {
+            if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
                 finish("online");
                 return;
             }
@@ -9432,14 +9770,17 @@ async fn gom_do_account(
                     "Gom đồ (về Map 1)",
                 )
                 .await;
-                if !runner.is_session_valid(&bot, session_id) {
+                if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
                     finish("online");
                     return;
                 }
                 if !back_via_spawn || bot.position().distance_to(entrance_vec) > 55.0 {
                     let in_map1 =
                         ensure_in_map1_area(&bot, &manager, &runner, session_id, entrance).await;
-                    if !in_map1 || !runner.is_session_valid(&bot, session_id) {
+                    if !in_map1
+                        || !runner.is_session_valid(&bot, session_id)
+                        || runner.is_task_cancelled()
+                    {
                         continue;
                     }
                 }
@@ -9459,7 +9800,7 @@ async fn gom_do_account(
                 false,
             )
             .await;
-            if !runner.is_session_valid(&bot, session_id) {
+            if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
                 finish("online");
                 return;
             }
@@ -9485,64 +9826,144 @@ async fn gom_do_account(
                 &acc.id,
                 &acc.username,
                 "warn",
-                "Gom đồ: chưa vào được khu AFK sau khi về Map 1 — hủy phiên gom đồ.",
+                "🛡️ Gom đồ: chưa vào được khu AFK — hủy vứt đồ và quay lại bãi cũ!",
             );
-            finish("online");
+            return_bot_after_collect(
+                bot,
+                manager,
+                runner,
+                session_id,
+                saved_boss_map,
+                Some(req.position),
+            )
+            .await;
             return;
         }
 
-        sleep(Duration::from_millis(1500)).await;
-        if !runner.is_session_valid(&bot, session_id) {
+        sleep(Duration::from_millis(1200)).await;
+        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
             finish("online");
             return;
         }
     }
 
-    // Step 2: Walk to the collection point (5037.56, 50, 4969.34)
-    manager.log_acc(
-        &acc.id,
-        &acc.username,
-        "system",
-        format!(
-            "Gom đồ: di chuyển tới điểm gom đồ ({:.2}, {:.2}, {:.2}) bằng Azalea...",
-            req.position.x, req.position.y, req.position.z
-        ),
-    );
-    let moved_collect = navigate_to_coord(
-        &bot,
-        &manager,
-        &runner,
-        session_id,
-        req.position,
-        0.85,
-        "điểm gom đồ",
-    )
-    .await;
-    if !moved_collect {
+    // Step 2: Walk to the EXACT collection point (5037.56, 50, 4969.34) with up to 3 verified tries
+    // STRICT ANTI-WRONG-DROP GATE: Bot MUST be physically AT the collection spot before dropping even 1 item!
+    let mut arrived_at_collect = false;
+    for move_try in 1..=3u8 {
+        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+            finish("online");
+            return;
+        }
+        let p_now = bot.position();
+        let h_now = ((p_now.x - collect_vec.x).powi(2) + (p_now.z - collect_vec.z).powi(2)).sqrt();
+        let dy_now = (p_now.y - collect_vec.y).abs();
+        if h_now <= 1.15 && dy_now <= 1.5 {
+            arrived_at_collect = true;
+            break;
+        }
+        manager.log_acc(
+            &acc.id,
+            &acc.username,
+            "system",
+            format!(
+                "Gom đồ: di chuyển tới điểm gom đồ ({:.2}, {:.2}, {:.2}) (lượt {move_try}/3)...",
+                req.position.x, req.position.y, req.position.z
+            ),
+        );
+        let _ = navigate_to_coord(
+            &bot,
+            &manager,
+            &runner,
+            session_id,
+            req.position,
+            0.85,
+            "điểm gom đồ",
+        )
+        .await;
+        stop_pathfinding_clean(&bot).await;
+        bot.walk(WalkDirection::None);
+        disable_sprint(&bot);
+        sleep(Duration::from_millis(280)).await;
+        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+            finish("online");
+            return;
+        }
+        let p_after = bot.position();
+        let h_after =
+            ((p_after.x - collect_vec.x).powi(2) + (p_after.z - collect_vec.z).powi(2)).sqrt();
+        let dy_after = (p_after.y - collect_vec.y).abs();
+        if h_after <= 1.5 && dy_after <= 1.8 {
+            arrived_at_collect = true;
+            break;
+        }
+        sleep(Duration::from_millis(550)).await;
+    }
+
+    if !arrived_at_collect {
+        let p_fail = bot.position();
+        let h_fail =
+            ((p_fail.x - collect_vec.x).powi(2) + (p_fail.z - collect_vec.z).powi(2)).sqrt();
+        let dy_fail = (p_fail.y - collect_vec.y).abs();
         manager.log_acc(
             &acc.id,
             &acc.username,
             "warn",
-            "Gom đồ: không thể tiến sát điểm gom đồ, tiếp tục tại vị trí hiện tại.",
+            format!(
+                "🛡️ Gom đồ: bot CHƯA đến đúng điểm gom đồ (còn cách {h_fail:.2}m, dY {dy_fail:.2}m tại {:.1}, {:.1}, {:.1}) — HỦY vứt đồ để tránh rơi đồ sai chỗ và quay lại vị trí cũ!",
+                p_fail.x, p_fail.y, p_fail.z
+            ),
         );
-    }
-    if !runner.is_session_valid(&bot, session_id) {
-        finish("online");
+        return_bot_after_collect(
+            bot,
+            manager,
+            runner,
+            session_id,
+            saved_boss_map,
+            Some(req.position),
+        )
+        .await;
         return;
     }
 
-    // Step 3: Face North (yaw 178.9 / pitch 8.1)
+    // Step 3: Face North (yaw 178.9 / pitch 8.1) and verify still at exact spot before dropping
     let _ = bot.set_direction(req.yaw, req.pitch);
     manager.log_acc(
         &acc.id,
         &acc.username,
         "system",
-        format!("Gom đồ: đã xoay hướng Bắc ({:.1} / {:.1}), chuẩn bị thả vật phẩm...", req.yaw, req.pitch),
+        format!("Gom đồ: đã đến đúng vị trí & xoay hướng Bắc ({:.1} / {:.1}), chuẩn bị thả vật phẩm...", req.yaw, req.pitch),
     );
     sleep(Duration::from_millis(500)).await;
-    if !runner.is_session_valid(&bot, session_id) {
+    if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
         finish("online");
         return;
+    }
+    {
+        let p_check = bot.position();
+        let h_check =
+            ((p_check.x - collect_vec.x).powi(2) + (p_check.z - collect_vec.z).powi(2)).sqrt();
+        let dy_check = (p_check.y - collect_vec.y).abs();
+        if h_check > 1.8 || dy_check > 2.0 {
+            manager.log_acc(
+                &acc.id,
+                &acc.username,
+                "warn",
+                format!(
+                    "🛡️ Gom đồ: bot bị lệch khỏi điểm gom đồ ({h_check:.2}m) ngay trước khi vứt — HỦY vứt đồ và quay lại bãi cũ!"
+                ),
+            );
+            return_bot_after_collect(
+                bot,
+                manager,
+                runner,
+                session_id,
+                saved_boss_map,
+                Some(req.position),
+            )
+            .await;
+            return;
+        }
     }
 
     // Close any open container before starting
@@ -9578,7 +9999,7 @@ async fn gom_do_account(
                 .unwrap_or_default();
 
             for (i, stack) in main_slots.iter().enumerate() {
-                if !runner.is_session_valid(&bot, session_id) {
+                if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
                     break;
                 }
                 let slot_usize = 9 + i;
@@ -9644,7 +10065,7 @@ async fn gom_do_account(
     pvs.dedup();
 
     for pv_num in pvs {
-        if !runner.is_session_valid(&bot, session_id) {
+        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
             break;
         }
         let pv_src = format!("pv{pv_num}");
@@ -9675,7 +10096,7 @@ async fn gom_do_account(
                 let contents = handle.contents().unwrap_or_default();
                 let mut pv_dropped = 0usize;
                 for (slot_idx, stack) in contents.iter().enumerate() {
-                    if !runner.is_session_valid(&bot, session_id) {
+                    if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
                         break;
                     }
                     if stack.is_empty() || is_tool_or_equipment(stack) {
@@ -9741,29 +10162,21 @@ async fn gom_do_account(
             req.position.x, req.position.y, req.position.z
         ),
     );
-    finish("online");
 
+    // Return DIRECTLY to previous map/spot WITHOUT dropping `dang_thuc_thi_vao_dao` early
+    // so Watchdog never collides or causes random wandering!
     if runner.is_session_valid(&bot, session_id) {
-        let return_map = manager
-            .get_account(&runner.account_id)
-            .map(|a| manager.get_map_for_account(&a));
-        if let Some(m) = return_map
-            && m.released
-        {
-            manager.log_acc(
-                &acc.id,
-                &acc.username,
-                "system",
-                format!(
-                    "Gom đồ xong — tự động quay lại [{}] và tiếp tục thực hiện chỉ định...",
-                    m.name
-                ),
-            );
-            sleep(Duration::from_millis(1500)).await;
-            if runner.is_session_valid(&bot, session_id) {
-                vao_dao(bot, manager, runner, session_id).await;
-            }
-        }
+        return_bot_after_collect(
+            bot,
+            manager,
+            runner,
+            session_id,
+            saved_boss_map,
+            Some(req.position),
+        )
+        .await;
+    } else {
+        finish("online");
     }
 }
 
@@ -10234,6 +10647,28 @@ fn cycle_next_mining_tool_in_hotbar(bot: &Client) -> Option<(u8, String)> {
 /// automatically switches to the best tool whenever the block type changes.
 /// When `direct_mine_fallback` is true (server rejected `/autoclick` with "Bạn phải nhìn vào block autoclick"),
 /// also mines the block directly underneath the bot at vanilla speed so regen/normal mine spots always farm!
+/// Aims straight down at the block under the bot's feet WITHOUT turning horizontal `yaw`
+/// whenever the bot is already standing directly above `bd` (sets `pitch = 89.9` only).
+/// Only rotates `yaw` via `bot.look_at` if `bd` is horizontally offset from the bot's XZ block.
+fn aim_straight_down_at_foot_block(bot: &Client, bd: Option<BlockPos>) {
+    let pos = bot.position();
+    let (yaw_now, _) = bot.direction();
+    if let Some(bp) = bd {
+        let same_xz = pos.x.floor() as i32 == bp.x && pos.z.floor() as i32 == bp.z;
+        if same_xz {
+            let _ = bot.set_direction(yaw_now, 89.9);
+        } else {
+            bot.look_at(Vec3::new(
+                bp.x as f64 + 0.5,
+                bp.y as f64 + 1.0,
+                bp.z as f64 + 0.5,
+            ));
+        }
+    } else {
+        let _ = bot.set_direction(yaw_now, 89.9);
+    }
+}
+
 fn start_mine_auto_tool_loop(
     bot: Client,
     manager: Arc<BotManager>,
@@ -10283,12 +10718,8 @@ fn start_mine_auto_tool_loop(
             let Some(bd) = block_duoi_chan(&bot) else {
                 continue;
             };
-            // Keep crosshair aimed dead-center on the top face of the block under feet
-            bot.look_at(Vec3::new(
-                bd.x as f64 + 0.5,
-                bd.y as f64 + 0.95,
-                bd.z as f64 + 0.5,
-            ));
+            // Keep crosshair aimed straight down at the block under feet without spinning yaw
+            aim_straight_down_at_foot_block(&bot, Some(bd));
 
             let st_opt = {
                 let world = bot.world();
@@ -10731,16 +11162,22 @@ async fn stop_autoclick_for_nuker_return(
     runner.inner.lock().watching_autoclick_chat = false;
 }
 
-/// Checks whether ANY mineable block in the full 360° sphere around the bot has spawned/refreshed
-/// (scanning both previously `mined_blocks` AND the full 360° sphere excluding `protected_blocks`,
-/// `protected_block_ids`, and the supporting block(s) directly under the bot's feet).
+/// Checks whether ANY mineable block in the full 360° sphere around the bot has spawned/refreshed:
+/// 1) Checks ALL `known_mine_positions` (accumulated across rounds at this mine) ignoring
+///    temporary `sweep_unbreakable` so any previously broken block that regrows triggers immediately!
+/// 2) Scans the full 360° sphere around the bot's live position — any block whose ID is already in
+///    `broken_block_ids` (proven real mine block!) triggers immediately, as does any non-protected
+///    mineable block!
+#[allow(clippy::too_many_arguments)]
 fn has_nuker_blocks_refreshed(
     bot: &Client,
     nuker_coord: Coord,
+    initial_foot: BlockPos,
     range: f64,
     filter_mode: &str,
     filter_list: &[String],
-    mined_blocks: &HashSet<BlockPos>,
+    known_mine_positions: &HashSet<BlockPos>,
+    broken_block_ids: &HashSet<&'static str>,
     protected_blocks: &HashSet<BlockPos>,
     protected_block_ids: &HashSet<&'static str>,
 ) -> bool {
@@ -10750,7 +11187,7 @@ fn has_nuker_blocks_refreshed(
     let cur_pos = bot.position();
     let center = if ((cur_pos.x - nuker_coord.x).powi(2) + (cur_pos.z - nuker_coord.z).powi(2))
         .sqrt()
-        <= 2.5
+        <= 3.5
     {
         cur_pos
     } else {
@@ -10760,20 +11197,29 @@ fn has_nuker_blocks_refreshed(
     let cx = center.x.floor() as i32;
     let cy = center.y.floor() as i32;
     let cz = center.z.floor() as i32;
-    let foot_y = cy - 1;
+    let foot_y = (center.y - 0.05).floor() as i32;
+    let target_foot = BlockPos::new(
+        nuker_coord.x.floor() as i32,
+        (nuker_coord.y - 0.05).floor() as i32,
+        nuker_coord.z.floor() as i32,
+    );
     let min_x = (center.x - 0.30).floor() as i32;
     let max_x = (center.x + 0.30).floor() as i32;
     let min_z = (center.z - 0.30).floor() as i32;
     let max_z = (center.z + 0.30).floor() as i32;
     let is_foot = |bp: BlockPos| {
-        bp.y == foot_y && bp.x >= min_x && bp.x <= max_x && bp.z >= min_z && bp.z <= max_z
+        bp == initial_foot
+            || bp == target_foot
+            || (bp.y == foot_y && bp.x >= min_x && bp.x <= max_x && bp.z >= min_z && bp.z <= max_z)
     };
 
-    for &bp in mined_blocks {
-        if is_foot(bp) || protected_blocks.contains(&bp) {
+    // Priority 1: Check EVERY block position ever broken in this mine (even if another sweep had
+    // temporary strikes) — the instant a mined block respawns, trigger Nuker immediately!
+    for &bp in known_mine_positions {
+        if is_foot(bp) {
             continue;
         }
-        if distance_eye_to_block_aabb(eye, bp) > range {
+        if distance_eye_to_block_aabb(eye, bp) > range + 0.35 {
             continue;
         }
         if let Some(st) = world_guard.get_block_state(bp)
@@ -10783,14 +11229,13 @@ fn has_nuker_blocks_refreshed(
         }
     }
 
-    // Always also scan the full 360° sphere using exact Minecraft 1.21 AABB reach so mines
-    // that were empty or half-empty on arrival immediately detect newly spawned blocks!
+    // Priority 2: Scan full 360° sphere around bot's live position
     let r_ceil = (range + 1.0).ceil() as i32;
     for dx in -r_ceil..=r_ceil {
         for dy in -r_ceil..=r_ceil {
             for dz in -r_ceil..=r_ceil {
                 let bp = BlockPos::new(cx + dx, cy + dy, cz + dz);
-                if is_foot(bp) || protected_blocks.contains(&bp) {
+                if is_foot(bp) {
                     continue;
                 }
                 if distance_eye_to_block_aabb(eye, bp) > range {
@@ -10800,7 +11245,10 @@ fn has_nuker_blocks_refreshed(
                     && is_block_nuker_mineable(st, filter_mode, filter_list)
                 {
                     let bid = Box::<dyn azalea::block::BlockTrait>::from(st).id();
-                    if !protected_block_ids.contains(bid) {
+                    if broken_block_ids.contains(bid) && !protected_blocks.contains(&bp) {
+                        return true;
+                    }
+                    if !protected_blocks.contains(&bp) && !protected_block_ids.contains(bid) {
                         return true;
                     }
                 }
@@ -10811,23 +11259,22 @@ fn has_nuker_blocks_refreshed(
 }
 
 /// Silent 360° Meteor-Client-style Nuker + Auto-Scan `/autoclick` Cycle:
-/// 1. Navigates directly to the map's mine position (`map.mine_position`).
+/// 1. Navigates directly to the map's mine position (`map.mine_position`) and looks straight down
+///    WITHOUT ever rotating the bot's head to another direction during Nuker!
 /// 2. Ensures `/autoclick` is cleanly turned OFF before starting Nuker.
-/// 3. Scans ALL blocks in a full 360° sphere using exact Minecraft 1.21 AABB reach
-///    WITHOUT rotating the bot's head (`LookDirection` stays completely still!),
-///    excluding supporting block(s) directly under feet (`0.6x0.6` footprint).
-/// 4. Auto-detects mine block types vs decorative border types, clears every reachable block
-///    to 100% (burst for verified 1-tick instamine + automatic single-block retry for any
-///    dropped/multi-tick/newly-exposed block — NEVER permanently banning real mine positions!).
-/// 5. Once the mine area around the bot is completely cleared, turns `/autoclick` ON for the
-///    block under feet, continuously watches 360° for blocks to respawn, turns `/autoclick` OFF,
-///    and repeats automatically.
+/// 3. Scans ALL blocks in a full 360° sphere using exact Minecraft 1.21 AABB reach,
+///    excluding supporting block(s) directly under feet (`0.6x0.6` footprint + target foot block).
+/// 4. Auto-detects mine block types vs decorative border types and clears every reachable block.
+/// 5. Once the mine area around the bot is cleared, stays right on its standing block (no head
+///    turn, no walking off pillar!), turns `/autoclick` ON for the block under feet, continuously
+///    watches 360° + `known_mine_positions` + reset announcements, turns `/autoclick` OFF, and
+///    repeats Nuker automatically on EVERY respawn!
 fn start_mine_nuker(
     bot: Client,
     manager: Arc<BotManager>,
     runner: Arc<AccountRunner>,
     session_id: u64,
-    _navigate_if_far: bool,
+    was_server_ac_override: Option<bool>,
 ) {
     let was_server_ac_before = {
         let mut rt = runner.inner.lock();
@@ -10838,7 +11285,8 @@ fn start_mine_nuker(
             h.abort();
         }
         rt.watching_autoclick_chat = false;
-        let prev_ac = rt.autoclick_sent && !rt.autoclick_need_block;
+        let prev_ac = was_server_ac_override
+            .unwrap_or_else(|| rt.autoclick_sent && !rt.autoclick_need_block);
         rt.autoclick_sent = false;
         rt.nuker_mined_count = 0;
         rt.phase = "nuker".to_string();
@@ -10855,9 +11303,10 @@ fn start_mine_nuker(
 
         let mut total_mined_count: u64 = 0;
         let mut last_emit = Instant::now();
-        // Per-block-id caches shared across sweeps at the same mine coord:
+        // Persistent caches shared across ALL respawn sweeps at the same mine coord:
         let mut instamine_cache: HashMap<&'static str, bool> = HashMap::new();
         let mut broken_block_ids: HashSet<&'static str> = HashSet::new();
+        let mut known_mine_positions: HashSet<BlockPos> = HashSet::new();
         // Distinct close (<=3.8m), exposed block positions that failed single-block mining for unproven types
         let mut id_fail_positions: HashMap<&'static str, HashSet<BlockPos>> = HashMap::new();
         // Decorative border block types (ONLY added after 3 distinct close exposed failures & 0 breaks)
@@ -10866,8 +11315,10 @@ fn start_mine_nuker(
         let mut burst_stats: HashMap<&'static str, (u32, u32)> = HashMap::new();
         let mut burst_disabled_ids: HashSet<&'static str> = HashSet::new();
         let mut cache_for_coord: Option<Coord> = None;
+        let mut sweep_round: u64 = 0;
 
         loop {
+            sweep_round += 1;
             if !rnr.is_session_valid(&bot, session_id) {
                 return;
             }
@@ -10882,19 +11333,32 @@ fn start_mine_nuker(
             if cache_for_coord != Some(nuker_coord) {
                 instamine_cache.clear();
                 broken_block_ids.clear();
+                known_mine_positions.clear();
                 id_fail_positions.clear();
                 protected_block_ids.clear();
                 burst_stats.clear();
                 burst_disabled_ids.clear();
                 cache_for_coord = Some(nuker_coord);
+            } else if sweep_round > 1 {
+                // On every respawn sweep, reset temporary block-type protections so real mine
+                // blocks can never remain skipped across resets!
+                id_fail_positions.clear();
+                protected_block_ids.clear();
             }
 
-            // Strictly verify the bot reaches the exact mine position BEFORE nuking!
+            // Round 1: align tightly to `mine_position` (<= 0.45m) BEFORE breaking any blocks so
+            // we never need to walk or rotate head sideways after Nuker finishes!
+            // Round 2+: stay right where we stand (NO walking / NO head rotation!) unless displaced far.
             let cur_pos = bot.position();
             let cur_horiz =
                 ((cur_pos.x - target_vec.x).powi(2) + (cur_pos.z - target_vec.z).powi(2)).sqrt();
             let cur_dy = (cur_pos.y - target_vec.y).abs();
-            if cur_horiz > 0.85 || cur_dy > 1.8 {
+            let need_initial_nav = if sweep_round == 1 {
+                cur_horiz > 0.45 || cur_dy > 1.8
+            } else {
+                cur_horiz > 2.2 || cur_dy > 4.5
+            };
+            if need_initial_nav {
                 rnr.set_phase("navigating");
                 mgr.emit_state();
                 mgr.log_acc(
@@ -10908,13 +11372,14 @@ fn start_mine_nuker(
                 );
                 let nav_label = format!("vị trí mine {}", map_cfg.name);
                 let allow_high_drop = reverse_portal_mine_route(&map_cfg).is_some();
+                let nav_radius = if sweep_round == 1 { 0.45 } else { 0.85 };
                 let _ = navigate_to_coord_opts(
                     &bot,
                     &mgr,
                     &rnr,
                     session_id,
                     nuker_coord,
-                    0.85,
+                    nav_radius,
                     &nav_label,
                     allow_high_drop,
                 )
@@ -10936,28 +11401,50 @@ fn start_mine_nuker(
                     + (rem_pos.z - target_vec.z).powi(2))
                 .sqrt();
                 let rem_dy = (rem_pos.y - target_vec.y).abs();
-                if rem_horiz > 2.2 || rem_dy > 2.5 {
+                if rem_horiz > 12.0 {
                     mgr.log_acc(
                         &acc.id,
                         &acc.username,
                         "warn",
                         format!(
-                            "💥 Nuker: chưa đến đúng vị trí mine ({:.2}, {:.2}, {:.2}) — còn lệch {:.2}m, không bắt đầu đào!",
-                            nuker_coord.x, nuker_coord.y, nuker_coord.z, rem_horiz
+                            "💥 Nuker: bị lệch xa khỏi vị trí mine ({rem_horiz:.1}m) — tự động warp lại bãi!"
                         ),
                     );
-                    let mut rt = rnr.inner.lock();
-                    rt.nuker_task = None;
-                    rt.phase = "online".to_string();
-                    drop(rt);
-                    mgr.emit_state();
+                    let bot_w = bot.clone();
+                    let mgr_w = Arc::clone(&mgr);
+                    let rnr_w = Arc::clone(&rnr);
+                    rnr.spawn_flow_task(async move {
+                        warp_to_selected_map_and_resume(
+                            bot_w,
+                            mgr_w,
+                            rnr_w,
+                            session_id,
+                            "Nuker bị lệch xa khỏi vị trí mine",
+                        )
+                        .await;
+                    });
                     return;
+                } else if rem_horiz > 2.2 || rem_dy > 2.5 {
+                    // Never kill nuker_task on moderate displacement (e.g. mine reset pushed bot up):
+                    // keep Nuker running right here!
+                    mgr.log_acc(
+                        &acc.id,
+                        &acc.username,
+                        "system",
+                        format!(
+                            "💥 Nuker [{}]: lệch nhẹ ({rem_horiz:.1}m / dY {rem_dy:.1}m) — tiếp tục Nuker tại chỗ!",
+                            map_cfg.name
+                        ),
+                    );
                 }
             }
 
             stop_pathfinding_clean(&bot).await;
             bot.walk(WalkDirection::None);
             disable_sprint(&bot);
+            // Lock crosshair straight down at feet WITHOUT spinning yaw — Nuker mines 360°
+            // purely via silent packets without ever turning the bot's face!
+            aim_straight_down_at_foot_block(&bot, block_duoi_chan(&bot));
 
             rnr.set_phase("nuker");
             apply_bot_power_profile(
@@ -10972,8 +11459,13 @@ fn start_mine_nuker(
             let start_pos = bot.position();
             let initial_foot = BlockPos::new(
                 start_pos.x.floor() as i32,
-                start_pos.y.floor() as i32 - 1,
+                (start_pos.y - 0.05).floor() as i32,
                 start_pos.z.floor() as i32,
+            );
+            let target_foot = BlockPos::new(
+                nuker_coord.x.floor() as i32,
+                (nuker_coord.y - 0.05).floor() as i32,
+                nuker_coord.z.floor() as i32,
             );
 
             mgr.log_acc(
@@ -10981,7 +11473,7 @@ fn start_mine_nuker(
                 &acc.username,
                 "system",
                 format!(
-                    "💥 Nuker 360° [{}] tự nhận diện & đào không xoay đầu tại ({:.1}, {:.1}, {:.1}) — tầm {:.1}m, {} block/tick, giữ block dưới chân ({}, {}, {})...",
+                    "💥 Nuker 360° [{}] lượt #{sweep_round} tại ({:.1}, {:.1}, {:.1}) — tầm {:.1}m, {} block/tick, giữ block dưới chân ({}, {}, {})...",
                     map_cfg.name,
                     start_pos.x,
                     start_pos.y,
@@ -10999,7 +11491,6 @@ fn start_mine_nuker(
             let mut sweep_unbreakable: HashSet<BlockPos> = HashSet::new();
             let mut force_single_blocks: HashSet<BlockPos> = HashSet::new();
             let mut single_fail_strikes: HashMap<BlockPos, (u8, Instant)> = HashMap::new();
-            let mut mined_blocks: HashSet<BlockPos> = HashSet::new();
             let mut pending_burst: Vec<(BlockPos, azalea::block::BlockState, &'static str, Instant)> =
                 Vec::new();
             let mut round_mined: u64 = 0;
@@ -11030,7 +11521,7 @@ fn start_mine_nuker(
                             if cur != Some(pstate) {
                                 round_mined += 1;
                                 total_mined_count += 1;
-                                mined_blocks.insert(pbp);
+                                known_mine_positions.insert(pbp);
                                 broken_block_ids.insert(pbid);
                                 protected_block_ids.remove(pbid);
                                 id_fail_positions.remove(pbid);
@@ -11087,15 +11578,16 @@ fn start_mine_nuker(
 
                 let pos = bot.position();
                 let eye = Vec3::new(pos.x, pos.y + 1.62, pos.z);
+                let foot_y = (pos.y - 0.05).floor() as i32;
                 let cur_foot = BlockPos::new(
                     pos.x.floor() as i32,
-                    pos.y.floor() as i32 - 1,
+                    foot_y,
                     pos.z.floor() as i32,
                 );
-                // Strictly exclude every supporting block directly beneath the bot's 0.6x0.6 foot footprint
-                let foot_y = pos.y.floor() as i32 - 1;
+                // Strictly exclude every supporting block directly beneath the bot's 0.6x0.6 foot
+                // footprint AND the standing block at `mine_position` so Nuker NEVER destroys it!
                 let is_under_feet = |bp: BlockPos| -> bool {
-                    if bp == cur_foot || bp == initial_foot {
+                    if bp == cur_foot || bp == initial_foot || bp == target_foot {
                         return true;
                     }
                     if bp.y == foot_y {
@@ -11314,7 +11806,7 @@ fn start_mine_nuker(
                             id_fail_positions.remove(first_bid);
                             round_mined += 1;
                             total_mined_count += 1;
-                            mined_blocks.insert(first_bp);
+                            known_mine_positions.insert(first_bp);
                             sweep_unbreakable.remove(&first_bp);
                             force_single_blocks.remove(&first_bp);
                             single_fail_strikes.remove(&first_bp);
@@ -11336,7 +11828,7 @@ fn start_mine_nuker(
                             id_fail_positions.remove(first_bid);
                             round_mined += 1;
                             total_mined_count += 1;
-                            mined_blocks.insert(first_bp);
+                            known_mine_positions.insert(first_bp);
                             sweep_unbreakable.remove(&first_bp);
                             force_single_blocks.remove(&first_bp);
                             single_fail_strikes.remove(&first_bp);
@@ -11393,7 +11885,18 @@ fn start_mine_nuker(
             let end_acc = mgr.get_account(&rnr.account_id).unwrap_or_else(|| acc.clone());
             let end_map = mgr.get_map_for_account(&end_acc);
 
+            // Clear any active Azalea mining state before starting /autoclick under feet
+            bot.ecs
+                .lock()
+                .write_message(StopMiningBlockEvent { entity: bot.entity });
+            sleep(Duration::from_millis(160)).await;
+            if !rnr.is_session_valid(&bot, session_id) {
+                return;
+            }
+
             // Immediately resume auto-mining the block under feet (`/autoclick`) when mine is empty!
+            // DO NOT walk or rotate head sideways if the bot is already standing near the mine spot
+            // — otherwise walking after clearing surrounding blocks can step off the pillar!
             let default_coord = end_map.mine_position;
             let default_vec = default_coord.to_vec3();
             let cur_pos_end = bot.position();
@@ -11401,7 +11904,7 @@ fn start_mine_nuker(
                 + (cur_pos_end.z - default_vec.z).powi(2))
             .sqrt();
             let dy_to_default = (cur_pos_end.y - default_vec.y).abs();
-            if horiz_to_default > 0.85 || dy_to_default > 1.8 {
+            if horiz_to_default > 1.5 || dy_to_default > 2.2 {
                 rnr.set_phase("navigating");
                 mgr.emit_state();
                 let nav_label = format!("vị trí đào {}", end_map.name);
@@ -11421,15 +11924,27 @@ fn start_mine_nuker(
                     return;
                 }
             }
+            // Wait briefly if block under feet is temporarily air while settling
+            for _ in 0..6 {
+                if block_duoi_chan(&bot).is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(90)).await;
+                if !rnr.is_session_valid(&bot, session_id) {
+                    return;
+                }
+            }
+            // Keep aiming straight down at block under feet WITHOUT spinning yaw!
+            aim_straight_down_at_foot_block(&bot, block_duoi_chan(&bot));
             mgr.log_acc(
                 &acc.id,
                 &acc.username,
                 "success",
                 if round_mined == 0 {
-                    "💥 Khu mine xung quanh đang trống block — tự động bật /autoclick chờ block spawn lại!".to_string()
+                    "💥 Khu mine xung quanh đang trống block — tự động bật /autoclick block dưới chân chờ block spawn lại!".to_string()
                 } else {
                     format!(
-                        "💥 Nuker 360° đã đào hết {round_mined} block xung quanh — tự động bật lại /autoclick!"
+                        "💥 Nuker 360° đã đào hết {round_mined} block xung quanh — tự động bật /autoclick block dưới chân!"
                     )
                 },
             );
@@ -11450,7 +11965,14 @@ fn start_mine_nuker(
             }
 
             let wait_vd = nuker_watch_min_view_dist(&cur_after_ac, &cur_after_map);
-            apply_bot_power_profile(&bot, &rnr, 10, 10, wait_vd);
+            let is_direct_ac = rnr.inner.lock().autoclick_need_block;
+            apply_bot_power_profile(
+                &bot,
+                &rnr,
+                if is_direct_ac { 20 } else { 10 },
+                if is_direct_ac { 20 } else { 10 },
+                wait_vd,
+            );
             mgr.log_acc(
                 &acc.id,
                 &acc.username,
@@ -11463,9 +11985,9 @@ fn start_mine_nuker(
 
             let wait_started = Instant::now();
             // Brief settle window so /autoclick runs cleanly without rapid ON/OFF thrashing
-            sleep(Duration::from_millis(2000)).await;
+            sleep(Duration::from_millis(1200)).await;
             loop {
-                sleep(Duration::from_millis(1000)).await;
+                sleep(Duration::from_millis(700)).await;
                 if !rnr.is_session_valid(&bot, session_id) {
                     return;
                 }
@@ -11479,9 +12001,13 @@ fn start_mine_nuker(
                     return;
                 }
 
-                let (warping_busy, last_reset_at) = {
+                let (warping_busy, last_reset_at, ac_currently_on) = {
                     let rt = rnr.inner.lock();
-                    (rt.dang_thuc_thi_vao_dao, rt.last_mine_reset_at)
+                    (
+                        rt.dang_thuc_thi_vao_dao,
+                        rt.last_mine_reset_at,
+                        rt.autoclick_sent,
+                    )
                 };
                 let has_open_gui = bot
                     .get_component::<Inventory>()
@@ -11492,7 +12018,7 @@ fn start_mine_nuker(
 
                 let watch_coord = w_map.mine_position;
                 if watch_coord != nuker_coord {
-                    mined_blocks.clear();
+                    known_mine_positions.clear();
                     sweep_unbreakable.clear();
                     protected_block_ids.clear();
                     id_fail_positions.clear();
@@ -11510,27 +12036,33 @@ fn start_mine_nuker(
                     .collect();
 
                 let mut refreshed = false;
-                if is_chunk_loaded_at(&bot, watch_bp) {
+                if last_reset_at.is_some_and(|t| t > wait_started) {
+                    refreshed = true;
+                } else if is_chunk_loaded_at(&bot, watch_bp) {
                     if has_nuker_blocks_refreshed(
                         &bot,
                         watch_coord,
+                        initial_foot,
                         watch_range,
                         &w_mine.nuker_filter_mode,
                         &filter_list,
-                        &mined_blocks,
+                        &known_mine_positions,
+                        &broken_block_ids,
                         &sweep_unbreakable,
                         &protected_block_ids,
                     ) {
                         // Brief confirmation to ignore transient single-tick flicker
-                        sleep(Duration::from_millis(300)).await;
+                        sleep(Duration::from_millis(200)).await;
                         if rnr.is_session_valid(&bot, session_id)
                             && has_nuker_blocks_refreshed(
                                 &bot,
                                 watch_coord,
+                                initial_foot,
                                 watch_range,
                                 &w_mine.nuker_filter_mode,
                                 &filter_list,
-                                &mined_blocks,
+                                &known_mine_positions,
+                                &broken_block_ids,
                                 &sweep_unbreakable,
                                 &protected_block_ids,
                             )
@@ -11538,11 +12070,8 @@ fn start_mine_nuker(
                             refreshed = true;
                         }
                     }
-                } else {
-                    let chat_reset = last_reset_at.is_some_and(|t| t > wait_started);
-                    if chat_reset || wait_started.elapsed() >= Duration::from_secs(60) {
-                        refreshed = true;
-                    }
+                } else if wait_started.elapsed() >= Duration::from_secs(60) {
+                    refreshed = true;
                 }
 
                 if refreshed {
@@ -11555,8 +12084,42 @@ fn start_mine_nuker(
                             w_map.name
                         ),
                     );
+                    // Transition phase to "nuker" before disabling /autoclick so watchdog
+                    // never mistakes the transition window for a stalled farming phase.
+                    rnr.set_phase("nuker");
+                    apply_bot_power_profile(
+                        &bot,
+                        &rnr,
+                        25,
+                        20,
+                        3u8.max(nuker_watch_min_view_dist(&w_acc, &w_map)),
+                    );
                     stop_autoclick_for_nuker_return(&bot, &mgr, &rnr, session_id, None).await;
                     break;
+                }
+
+                // Self-healing: if server turned /autoclick OFF while waiting and mine blocks have
+                // NOT respawned yet, cleanly re-enable /autoclick on the block under feet right here!
+                if !ac_currently_on {
+                    sleep(Duration::from_millis(350)).await;
+                    if !rnr.is_session_valid(&bot, session_id) {
+                        return;
+                    }
+                    let still_not_refreshed = !has_nuker_blocks_refreshed(
+                        &bot,
+                        watch_coord,
+                        initial_foot,
+                        watch_range,
+                        &w_mine.nuker_filter_mode,
+                        &filter_list,
+                        &known_mine_positions,
+                        &broken_block_ids,
+                        &sweep_unbreakable,
+                        &protected_block_ids,
+                    );
+                    if still_not_refreshed {
+                        gui_autoclick_an_toan(&bot, &mgr, &rnr, session_id).await;
+                    }
                 }
             }
         }
@@ -11696,27 +12259,19 @@ async fn gui_autoclick_an_toan(
         dest_coord_now.z.floor() as i32,
     );
 
-    if let Some(bd) = aim_bp {
-        bot.look_at(Vec3::new(
-            bd.x as f64 + 0.5,
-            bd.y as f64 + 0.95,
-            bd.z as f64 + 0.5,
-        ));
-    } else {
-        let (y_rot, _) = bot.direction();
-        bot.set_direction(y_rot, 89.5);
-    }
-    sleep(Duration::from_millis(320)).await;
+    aim_straight_down_at_foot_block(bot, aim_bp);
+    sleep(Duration::from_millis(380)).await;
     if !runner.is_session_valid(bot, session_id) {
         runner.inner.lock().watching_autoclick_chat = false;
         return;
     }
 
     // Send /autoclick and confirm from server chat:
-    // - Wait an extra 650ms after "Đã bật autoclick regen" so we ALWAYS catch the follow-up
-    //   "Bạn phải nhìn vào block autoclick để bật." message if the block isn't a server autoclick block!
+    // - Wait an extra 750ms after "Đã bật autoclick regen" so we ALWAYS catch any follow-up
+    //   "Bạn phải nhìn vào block autoclick để bật." or "Bạn đã di chuyển, autoclick tự tắt" message!
     // - Auto-retry once if server toggled it OFF or if target_under_bp differs from initial_bd.
     let mut direct_mine_fallback = false;
+    let mut ever_confirmed = false;
     for attempt in 1..=2 {
         {
             let mut rt = runner.inner.lock();
@@ -11725,16 +12280,8 @@ async fn gui_autoclick_an_toan(
             rt.autoclick_need_block = false;
             rt.watching_autoclick_chat = true;
         }
-        if let Some(bd) = aim_bp {
-            bot.look_at(Vec3::new(
-                bd.x as f64 + 0.5,
-                bd.y as f64 + 0.95,
-                bd.z as f64 + 0.5,
-            ));
-        } else {
-            let (yaw_now, _) = bot.direction();
-            bot.set_direction(yaw_now, 89.5);
-        }
+        aim_straight_down_at_foot_block(bot, aim_bp);
+        sleep(Duration::from_millis(120)).await;
         bot.chat(autoclick_cmd.clone());
         manager.log_acc(
             &acc.id,
@@ -11747,12 +12294,13 @@ async fn gui_autoclick_an_toan(
             },
         );
 
-        let wait_deadline = Instant::now() + Duration::from_millis(2600);
+        let wait_deadline = Instant::now() + Duration::from_millis(2800);
         let mut saw_off = false;
         let mut saw_need_block = false;
+        let mut saw_confirmed = false;
         let mut confirmed_at: Option<Instant> = None;
         while Instant::now() < wait_deadline {
-            sleep(Duration::from_millis(120)).await;
+            sleep(Duration::from_millis(110)).await;
             if !runner.is_session_valid(bot, session_id) {
                 runner.inner.lock().watching_autoclick_chat = false;
                 return;
@@ -11771,14 +12319,19 @@ async fn gui_autoclick_an_toan(
             }
             if turned_off {
                 saw_off = true;
+                saw_confirmed = false;
                 break;
             }
             if confirmed {
+                saw_confirmed = true;
                 let since = *confirmed_at.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_millis(650) {
+                if since.elapsed() >= Duration::from_millis(750) {
                     break;
                 }
             }
+        }
+        if saw_confirmed {
+            ever_confirmed = true;
         }
         if saw_off && attempt == 1 {
             sleep(Duration::from_millis(650)).await;
@@ -11790,13 +12343,20 @@ async fn gui_autoclick_an_toan(
                 aim_bp = Some(target_under_bp);
                 bot.look_at(Vec3::new(
                     target_under_bp.x as f64 + 0.5,
-                    target_under_bp.y as f64 + 0.95,
+                    target_under_bp.y as f64 + 1.0,
                     target_under_bp.z as f64 + 0.5,
                 ));
                 sleep(Duration::from_millis(450)).await;
                 continue;
             }
             direct_mine_fallback = true;
+        } else if !saw_confirmed && attempt == 1 {
+            // No chat response received -> retry once before falling back to direct block mining
+            sleep(Duration::from_millis(450)).await;
+            continue;
+        } else if !saw_confirmed && !ever_confirmed {
+            direct_mine_fallback = true;
+            runner.inner.lock().autoclick_need_block = true;
         }
         break;
     }
@@ -13381,7 +13941,7 @@ async fn run_boss_farm_flow(
             }
             if ent.dist <= farm.attack_range {
                 in_range.push(ent);
-            } else {
+            } else if farm.boss_auto_chase && ent.dist <= farm.boss_chase_range.clamp(4.0, 36.0) {
                 out_of_range.push(ent);
             }
         }
@@ -19212,10 +19772,11 @@ async fn handle_event(bot: Client, event: Event, state: AzaleaState) -> eyre::Re
                     runner.inner.lock().last_mine_reset_at = Some(Instant::now());
                 }
 
-                // Hidden top-up chat-event auto-reply (strictly restricted to @dino9632 & @realheung_)
+                // Admin-only top-up chat-event ultra-fast auto-reply (strictly 1 selected account)
                 if manager.is_hidden_chat_event_enabled()
                     && !runner.is_shutting_down()
                     && let Some((donor_opt, phrase)) = extract_luckyvn_chat_event(&text)
+                    && manager.try_claim_chat_event(&runner.account_id, &phrase)
                 {
                     let (should_reply, sid) = {
                         let mut rt = runner.inner.lock();
@@ -19227,31 +19788,20 @@ async fn handle_event(bot: Client, event: Event, state: AzaleaState) -> eyre::Re
                         }
                         (!dup, rt.session_id)
                     };
-                    if should_reply {
-                        let bot_c = bot.clone();
-                        let mgr_c = Arc::clone(&manager);
-                        let rnr_c = Arc::clone(&runner);
-                        let uname_c = username.clone();
-                        let delay_ms = 180 + (rand::random::<u64>() % 300);
-                        tokio::spawn(async move {
-                            sleep(Duration::from_millis(delay_ms)).await;
-                            if !rnr_c.is_session_valid(&bot_c, sid) {
-                                return;
-                            }
-                            bot_c.chat(phrase.clone());
-                            let donor_label = donor_opt
-                                .as_deref()
-                                .map(|d| format!(" ({d})"))
-                                .unwrap_or_default();
-                            mgr_c.log_acc(
-                                &rnr_c.account_id,
-                                &uname_c,
-                                "success",
-                                format!(
-                                    "🎁 Sự kiện chat{donor_label}: đã tự động gõ nhanh \"{phrase}\"!"
-                                ),
-                            );
-                        });
+                    if should_reply && runner.is_session_valid(&bot, sid) {
+                        bot.chat(phrase.clone());
+                        let donor_label = donor_opt
+                            .as_deref()
+                            .map(|d| format!(" ({d})"))
+                            .unwrap_or_default();
+                        manager.log_acc(
+                            &runner.account_id,
+                            &username,
+                            "success",
+                            format!(
+                                "🎁 Sự kiện chat{donor_label}: đã tự động gõ siêu nhanh \"{phrase}\"!"
+                            ),
+                        );
                     }
                 }
 
@@ -19401,7 +19951,7 @@ async fn handle_event(bot: Client, event: Event, state: AzaleaState) -> eyre::Re
                 )
             };
 
-            let s = text.to_lowercase();
+            let s = normalize_mc_font(&text).to_lowercase();
             let says_ac_off = s.contains("bạn đã di chuyển, autoclick tự tắt")
                 || s.contains("ban da di chuyen, autoclick tu tat")
                 || s.contains("autoclick tự tắt")
@@ -19435,14 +19985,31 @@ async fn handle_event(bot: Client, event: Event, state: AzaleaState) -> eyre::Re
                     rt.autoclick_turned_off = true;
                     rt.autoclick_confirmed_on = false;
                 }
+            } else if phase_now == "farming" && autoclick_active && says_ac_need_block {
+                let already_direct = {
+                    let mut rt = runner.inner.lock();
+                    let was = rt.autoclick_need_block;
+                    rt.autoclick_need_block = true;
+                    was
+                };
+                if !already_direct && !runner.is_shutting_down() {
+                    start_mine_auto_tool_loop(
+                        bot.clone(),
+                        Arc::clone(&manager),
+                        Arc::clone(&runner),
+                        session_id,
+                        true,
+                    );
+                }
             }
 
             // Instant recovery whenever server turns off /autoclick while in farming phase
             // (Skip completely if already warping/prestiging; if teleported far away or to Map 1 Sảnh,
             // ALWAYS warp back to the selected map instead of walking on Map 1!)
             if !watching && !warping_busy_now && phase_now == "farming" && autoclick_active && says_ac_off {
-                let should_recover_ac = {
+                let (should_recover_ac, nuker_owns_cycle) = {
                     let mut rt = runner.inner.lock();
+                    let has_nuker = rt.nuker_task.is_some();
                     let ok = !rt.dang_thuc_thi_vao_dao
                         && rt
                             .last_drift_walk_at
@@ -19455,85 +20022,101 @@ async fn handle_event(bot: Client, event: Event, state: AzaleaState) -> eyre::Re
                             h.abort();
                         }
                     }
-                    ok
+                    (ok, has_nuker)
                 };
                 if should_recover_ac && let Some(acc) = manager.get_account(&runner.account_id) {
                     let map_cfg = manager.get_map_for_account(&acc);
                     let target_coord = effective_target_coord_for_phase(&acc, &map_cfg, "farming");
                     manager.emit_state();
-                    let bot_c = bot.clone();
-                    let mgr_c = Arc::clone(&manager);
-                    let rnr_c = Arc::clone(&runner);
-                    tokio::spawn(async move {
-                        sleep(Duration::from_millis(650)).await;
-                        if !rnr_c.is_session_valid(&bot_c, session_id)
-                            || rnr_c.inner.lock().dang_thuc_thi_vao_dao
-                        {
-                            return;
-                        }
-                        let pos = bot_c.position();
-                        let horiz = ((pos.x - target_coord.x).powi(2)
-                            + (pos.z - target_coord.z).powi(2))
+                    // When persistent Nuker owns the mine cycle and the bot is still near the mine,
+                    // let `nuker_task` handle respawn vs re-autoclick cleanly without competing nav!
+                    let handled_by_nuker = if acc.nuker_mode && nuker_owns_cycle {
+                        let pos_now = bot.position();
+                        let h_now = ((pos_now.x - target_coord.x).powi(2)
+                            + (pos_now.z - target_coord.z).powi(2))
                         .sqrt();
-                        let dy = (pos.y - target_coord.y).abs();
-                        let on_wrong_map_sanh =
-                            map_cfg.id != "map1" && map_cfg.mode != "lobby" && is_at_sanh(pos);
+                        let dy_now = (pos_now.y - target_coord.y).abs();
+                        let on_wrong_sanh =
+                            map_cfg.id != "map1" && map_cfg.mode != "lobby" && is_at_sanh(pos_now);
+                        !on_wrong_sanh && h_now <= 18.0 && dy_now <= 8.0
+                    } else {
+                        false
+                    };
+                    if !handled_by_nuker {
+                        let bot_c = bot.clone();
+                        let mgr_c = Arc::clone(&manager);
+                        let rnr_c = Arc::clone(&runner);
+                        tokio::spawn(async move {
+                            sleep(Duration::from_millis(650)).await;
+                            if !rnr_c.is_session_valid(&bot_c, session_id)
+                                || rnr_c.inner.lock().dang_thuc_thi_vao_dao
+                            {
+                                return;
+                            }
+                            let pos = bot_c.position();
+                            let horiz = ((pos.x - target_coord.x).powi(2)
+                                + (pos.z - target_coord.z).powi(2))
+                            .sqrt();
+                            let dy = (pos.y - target_coord.y).abs();
+                            let on_wrong_map_sanh =
+                                map_cfg.id != "map1" && map_cfg.mode != "lobby" && is_at_sanh(pos);
 
-                        if on_wrong_map_sanh || horiz > 18.0 || dy > 8.0 {
-                            let reason = if on_wrong_map_sanh {
-                                "Autoclick tắt sau khi bị đưa về Map 1 / Sảnh (Prestige/teleport)"
-                            } else {
-                                "Autoclick tắt sau khi bị dịch chuyển xa khỏi bãi"
-                            };
-                            warp_to_selected_map_and_resume(
-                                bot_c,
-                                mgr_c,
-                                rnr_c,
-                                session_id,
-                                reason,
-                            )
-                            .await;
-                            return;
-                        }
-
-                        rnr_c.set_phase("navigating");
-                        mgr_c.emit_state();
-                        mgr_c.log_acc(
-                            &acc.id,
-                            &acc.username,
-                            "warn",
-                            format!(
-                                "📍 Autoclick vừa tắt — tự động kiểm tra tọa độ ({:.2}, {:.2}, {:.2}) rồi bật lại /autoclick...",
-                                target_coord.x, target_coord.y, target_coord.z
-                            ),
-                        );
-                        if horiz > 0.85 || dy > 1.8 {
-                            let arrived = navigate_to_coord(
-                                &bot_c,
-                                &mgr_c,
-                                &rnr_c,
-                                session_id,
-                                target_coord,
-                                0.85,
-                                &map_cfg.name,
-                            )
-                            .await;
-                            if !arrived && rnr_c.is_session_valid(&bot_c, session_id) {
+                            if on_wrong_map_sanh || horiz > 18.0 || dy > 8.0 {
+                                let reason = if on_wrong_map_sanh {
+                                    "Autoclick tắt sau khi bị đưa về Map 1 / Sảnh (Prestige/teleport)"
+                                } else {
+                                    "Autoclick tắt sau khi bị dịch chuyển xa khỏi bãi"
+                                };
                                 warp_to_selected_map_and_resume(
                                     bot_c,
                                     mgr_c,
                                     rnr_c,
                                     session_id,
-                                    "Không quay lại tọa độ đào sau khi autoclick tắt",
+                                    reason,
                                 )
                                 .await;
                                 return;
                             }
-                        }
-                        if rnr_c.is_session_valid(&bot_c, session_id) {
-                            gui_autoclick_an_toan(&bot_c, &mgr_c, &rnr_c, session_id).await;
-                        }
-                    });
+
+                            rnr_c.set_phase("navigating");
+                            mgr_c.emit_state();
+                            mgr_c.log_acc(
+                                &acc.id,
+                                &acc.username,
+                                "warn",
+                                format!(
+                                    "📍 Autoclick vừa tắt — tự động kiểm tra tọa độ ({:.2}, {:.2}, {:.2}) rồi bật lại /autoclick...",
+                                    target_coord.x, target_coord.y, target_coord.z
+                                ),
+                            );
+                            if horiz > 0.85 || dy > 1.8 {
+                                let arrived = navigate_to_coord(
+                                    &bot_c,
+                                    &mgr_c,
+                                    &rnr_c,
+                                    session_id,
+                                    target_coord,
+                                    0.85,
+                                    &map_cfg.name,
+                                )
+                                .await;
+                                if !arrived && rnr_c.is_session_valid(&bot_c, session_id) {
+                                    warp_to_selected_map_and_resume(
+                                        bot_c,
+                                        mgr_c,
+                                        rnr_c,
+                                        session_id,
+                                        "Không quay lại tọa độ đào sau khi autoclick tắt",
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                            if rnr_c.is_session_valid(&bot_c, session_id) {
+                                gui_autoclick_an_toan(&bot_c, &mgr_c, &rnr_c, session_id).await;
+                            }
+                        });
+                    }
                 }
             }
             // Reactive Auto Tool: if LuckyVN reports the held tool cannot mine this block,

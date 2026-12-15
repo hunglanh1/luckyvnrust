@@ -32,12 +32,25 @@ pub fn is_owner_admin(discord_id: &str) -> bool {
     discord_id == OWNER_ADMIN_DISCORD_ID
 }
 
-pub fn is_hidden_chat_event_vip(discord_id: &str, username: &str) -> bool {
-    if is_owner_admin(discord_id) {
-        return true;
-    }
-    let uname = username.trim().trim_start_matches('@').to_ascii_lowercase();
-    matches!(uname.as_str(), "realheung_" | "dino9632")
+pub fn is_owner_admin_username(username: &str) -> bool {
+    let u = username.trim().trim_start_matches('@').to_ascii_lowercase();
+    matches!(u.as_str(), "realheung_" | "dino9632")
+}
+
+pub fn is_owner_admin_user(discord_id: &str, username: &str) -> bool {
+    is_owner_admin(discord_id) || is_owner_admin_username(username)
+}
+
+pub fn is_web_user_admin(user: &WebUser) -> bool {
+    is_owner_admin_user(&user.discord_id, &user.username)
+}
+
+fn is_admin_id_in_store(store: &AuthStore, discord_id: &str) -> bool {
+    is_owner_admin(discord_id)
+        || store
+            .users
+            .iter()
+            .any(|u| u.discord_id == discord_id && is_owner_admin_username(&u.username))
 }
 
 fn default_sync_mode() -> String {
@@ -649,7 +662,8 @@ impl AuthStore {
             store.sessions.retain(|s| s.expires_at_unix > now);
             let mut changed = false;
             for u in &mut store.users {
-                let expected = if is_owner_admin(&u.discord_id) {
+                let is_adm = is_web_user_admin(u);
+                let expected = if is_adm {
                     "admin"
                 } else {
                     "user"
@@ -658,7 +672,7 @@ impl AuthStore {
                     u.role = expected.to_string();
                     changed = true;
                 }
-                if is_owner_admin(&u.discord_id) && u.disabled {
+                if is_adm && u.disabled {
                     u.disabled = false;
                     changed = true;
                 }
@@ -927,7 +941,7 @@ impl AppHub {
             }
             for (uid, ts) in remote.deleted_users {
                 let safe = sanitize_discord_id(&uid);
-                if safe.is_empty() || is_owner_admin(&safe) {
+                if safe.is_empty() || is_admin_id_in_store(&store, &safe) {
                     continue;
                 }
                 let entry = store.deleted_users.entry(safe).or_insert(ts);
@@ -948,15 +962,16 @@ impl AppHub {
                     continue;
                 }
                 u.discord_id = id.clone();
-                u.role = if is_owner_admin(&id) {
+                let u_is_admin = is_web_user_admin(&u);
+                u.role = if u_is_admin {
                     "admin".to_string()
                 } else {
                     "user".to_string()
                 };
-                if is_owner_admin(&id) {
+                if u_is_admin {
                     u.disabled = false;
                 }
-                if !is_owner_admin(&id)
+                if !u_is_admin
                     && let Some(&del_ts) = store.deleted_users.get(&id)
                     && del_ts >= u.updated_at_unix
                 {
@@ -1019,12 +1034,13 @@ impl AppHub {
                     }
                     existing.known_webs = webs;
                     existing.known_ips = ips;
-                    existing.role = if is_owner_admin(&id) {
+                    let ex_is_admin = is_web_user_admin(existing);
+                    existing.role = if ex_is_admin {
                         "admin".to_string()
                     } else {
                         "user".to_string()
                     };
-                    if is_owner_admin(&id) {
+                    if ex_is_admin {
                         existing.disabled = false;
                     }
                 } else {
@@ -1042,7 +1058,7 @@ impl AppHub {
             }
             for id in user_order {
                 if let Some(u) = user_map.remove(&id) {
-                    if u.disabled && !is_owner_admin(&u.discord_id) {
+                    if u.disabled && !is_web_user_admin(&u) {
                         users_to_stop.push(u.discord_id.clone());
                     }
                     store.users.push(u);
@@ -1104,7 +1120,7 @@ impl AppHub {
             let active_user_ids: std::collections::HashSet<String> = store
                 .users
                 .iter()
-                .filter(|u| !u.disabled || is_owner_admin(&u.discord_id))
+                .filter(|u| !u.disabled || is_web_user_admin(u))
                 .map(|u| u.discord_id.clone())
                 .collect();
             store
@@ -1127,7 +1143,7 @@ impl AppHub {
         users_to_stop.sort();
         users_to_stop.dedup();
         for uid in users_to_stop {
-            if is_owner_admin(&uid) {
+            if is_admin_id_in_store(&self.store.lock(), &uid) {
                 continue;
             }
             let still_allowed = {
@@ -1455,8 +1471,8 @@ impl AppHub {
         caller: &WebUser,
         req: SyncConfigUpdateReq,
     ) -> Result<SyncStatusDto, String> {
-        if !is_owner_admin(&caller.discord_id) {
-            return Err("Chỉ tài khoản quản trị viên @realheung_ mới có quyền cấu hình đồng bộ đa Web.".to_string());
+        if !is_web_user_admin(caller) {
+            return Err("Chỉ tài khoản quản trị viên mới có quyền cấu hình đồng bộ đa Web.".to_string());
         }
         let mode = normalize_sync_mode(&req.mode);
         let mut endpoint_url = req.endpoint_url.trim().trim_end_matches('/').to_string();
@@ -1617,12 +1633,12 @@ impl AppHub {
         mut incoming: ServerModeConfig,
     ) -> Result<ServerModeStatusDto, String> {
         let already_configured = self.is_oauth_configured();
-        let is_admin = caller.is_some_and(|u| is_owner_admin(&u.discord_id));
+        let is_admin = caller.is_some_and(is_web_user_admin);
         if caller.is_some() && !is_admin {
-            return Err("Chỉ tài khoản quản trị viên @realheung_ mới được đổi chế độ Server.".to_string());
+            return Err("Chỉ tài khoản quản trị viên mới được đổi chế độ Server.".to_string());
         }
         if already_configured && !is_admin {
-            return Err("Chỉ tài khoản quản trị viên @realheung_ mới được đổi chế độ Server.".to_string());
+            return Err("Chỉ tài khoản quản trị viên mới được đổi chế độ Server.".to_string());
         }
 
         let mode = incoming.mode.trim().to_ascii_lowercase();
@@ -1701,12 +1717,12 @@ impl AppHub {
         let cfg = self.effective_oauth(fallback_origin);
         let configured = !cfg.client_id.is_empty() && !cfg.client_secret.is_empty();
         let user = self.authenticate_cookie(cookie_header);
-        let is_admin = user.as_ref().is_some_and(|u| is_owner_admin(&u.discord_id));
+        let is_admin = user.as_ref().is_some_and(is_web_user_admin);
         let (user_count, only_owner_or_empty) = {
             let store = self.store.lock();
             (
                 store.users.len(),
-                store.users.is_empty() || store.users.iter().all(|u| is_owner_admin(&u.discord_id)),
+                store.users.is_empty() || store.users.iter().all(is_web_user_admin),
             )
         };
         let can_reconfigure_oauth = if user.is_some() && !is_admin {
@@ -1782,9 +1798,9 @@ impl AppHub {
         mut incoming: DiscordOAuthConfig,
         _is_local_client: bool,
     ) -> Result<(), String> {
-        let is_admin = caller.is_some_and(|u| is_owner_admin(&u.discord_id));
+        let is_admin = caller.is_some_and(is_web_user_admin);
         if caller.is_some() && !is_admin {
-            return Err("Chỉ tài khoản quản trị viên @realheung_ mới được thay đổi cấu hình Discord OAuth2.".to_string());
+            return Err("Chỉ tài khoản quản trị viên mới được thay đổi cấu hình Discord OAuth2.".to_string());
         }
 
         incoming.client_id = incoming.client_id.trim().to_string();
@@ -1931,7 +1947,7 @@ impl AppHub {
         let now_unix = Local::now().timestamp();
         let session_token = random_hex_32();
 
-        let is_owner = is_owner_admin(&safe_id);
+        let is_owner = is_owner_admin_user(&safe_id, &discord_user.username);
         let assigned_role = if is_owner { "admin" } else { "user" }.to_string();
         let srv = self.server_mode_status();
         let web_origin = if srv.mode == "custom" && !srv.public_url.is_empty() {
@@ -2061,7 +2077,7 @@ impl AppHub {
         user: &WebUser,
         _cookie_header: Option<&str>,
     ) -> LicenseEvaluation {
-        if is_owner_admin(&user.discord_id) {
+        if is_web_user_admin(user) {
             return LicenseEvaluation {
                 active: true,
                 status: "admin".to_string(),
@@ -2149,7 +2165,7 @@ impl AppHub {
                 allow_auto_skill: is_pro_or_premium,
                 allow_boss_farm: is_premium,
                 allow_daily: !is_mini,
-                allow_chat_event: is_premium,
+                allow_chat_event: false,
                 tier,
             };
         }
@@ -2644,9 +2660,9 @@ impl AppHub {
         let mut user = store
             .users
             .iter()
-            .find(|u| u.discord_id == sess.discord_id && (!u.disabled || is_owner_admin(&u.discord_id)))?
+            .find(|u| u.discord_id == sess.discord_id && (!u.disabled || is_web_user_admin(u)))?
             .clone();
-        user.role = if is_owner_admin(&user.discord_id) {
+        user.role = if is_web_user_admin(&user) {
             "admin".to_string()
         } else {
             "user".to_string()
@@ -2668,37 +2684,30 @@ impl AppHub {
 
     pub fn manager_for_user(&self, discord_id: &str) -> Arc<BotManager> {
         let safe_id = sanitize_discord_id(discord_id);
-        let (allow_daily, allow_chat_event) = if is_owner_admin(&safe_id) {
-            (true, true)
-        } else {
-            let now_unix = Local::now().timestamp();
+        let (allow_daily, allow_chat_event) = {
             let store = self.store.lock();
-            let uname = store
-                .users
-                .iter()
-                .find(|u| u.discord_id == safe_id)
-                .map(|u| u.username.as_str())
-                .unwrap_or("");
-            let best_active_tier = store
-                .keys
-                .iter()
-                .rev()
-                .filter(|k| {
-                    k.bound_discord_id.as_deref() == Some(safe_id.as_str())
-                        && !k.revoked
-                        && k.expires_at_unix.is_none_or(|e| e > now_unix)
-                })
-                .max_by_key(|k| key_tier_rank(&k.tier))
-                .map(|k| normalize_key_tier(&k.tier));
-            let is_premium = best_active_tier.as_deref() == Some("premium");
-            let is_pro_or_premium = best_active_tier
-                .as_deref()
-                .is_some_and(|t| t == "pro" || t == "premium");
-            let is_locked_chat = best_active_tier
-                .as_deref()
-                .is_some_and(|t| t == "mini" || t == "pro");
-            let vip = is_hidden_chat_event_vip(&safe_id, uname);
-            (is_pro_or_premium, is_premium || (!is_locked_chat && vip))
+            if is_admin_id_in_store(&store, &safe_id) {
+                (true, true)
+            } else {
+                let now_unix = Local::now().timestamp();
+                let best_active_tier = store
+                    .keys
+                    .iter()
+                    .rev()
+                    .filter(|k| {
+                        k.bound_discord_id.as_deref() == Some(safe_id.as_str())
+                            && !k.revoked
+                            && k.expires_at_unix.is_none_or(|e| e > now_unix)
+                    })
+                    .max_by_key(|k| key_tier_rank(&k.tier))
+                    .map(|k| normalize_key_tier(&k.tier));
+                let is_pro_or_premium = best_active_tier
+                    .as_deref()
+                    .is_some_and(|t| t == "pro" || t == "premium");
+                // Auto Chat Point is strictly locked for ALL license keys (Mini, Pro, Premium) —
+                // ONLY Admin Discord accounts (@realheung_, @dino9632) can enable it!
+                (is_pro_or_premium, false)
+            }
         };
         let mut map = self.managers.lock();
         if let Some(mgr) = map.get(&safe_id) {
@@ -2737,7 +2746,7 @@ impl AppHub {
                 };
                 let mc_accounts = local_acc.max(u.last_mc_accounts);
                 let mc_running = local_run.max(u.last_mc_running);
-                let is_owner = is_owner_admin(&u.discord_id);
+                let is_owner = is_web_user_admin(&u);
                 let (license_key, license_status, license_tier) = if is_owner {
                     (None, "admin".to_string(), Some("admin".to_string()))
                 } else if let Some(k) = keys
@@ -2796,11 +2805,11 @@ impl AppHub {
         target_id: &str,
         role: &str,
     ) -> Result<(), String> {
-        if is_owner_admin(target_id) {
+        if is_admin_id_in_store(&self.store.lock(), target_id) {
             return Err("Không thể thay đổi quyền quản trị viên mặc định.".to_string());
         }
         if role == "admin" {
-            return Err("Chỉ tài khoản Discord @realheung_ mới được có quyền quản trị viên.".to_string());
+            return Err("Chỉ tài khoản quản trị viên (@realheung_, @dino9632) mới được có quyền quản trị viên.".to_string());
         }
         Ok(())
     }
@@ -2811,8 +2820,8 @@ impl AppHub {
         target_id: &str,
         disabled: bool,
     ) -> Result<(), String> {
-        if (actor_id == target_id || is_owner_admin(target_id)) && disabled {
-            return Err("Không thể khóa tài khoản quản trị viên @realheung_.".to_string());
+        if (actor_id == target_id || is_admin_id_in_store(&self.store.lock(), target_id)) && disabled {
+            return Err("Không thể khóa tài khoản quản trị viên.".to_string());
         }
         let now_unix = Local::now().timestamp();
         {
@@ -2839,8 +2848,8 @@ impl AppHub {
     }
 
     pub fn delete_user(&self, actor_id: &str, target_id: &str) -> Result<(), String> {
-        if actor_id == target_id || is_owner_admin(target_id) {
-            return Err("Không thể xóa tài khoản quản trị viên @realheung_.".to_string());
+        if actor_id == target_id || is_admin_id_in_store(&self.store.lock(), target_id) {
+            return Err("Không thể xóa tài khoản quản trị viên.".to_string());
         }
         let now_unix = Local::now().timestamp();
         {
