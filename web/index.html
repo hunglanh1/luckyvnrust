@@ -5663,6 +5663,7 @@
       if (tab === "console") renderConsoleLogs();
       if (tab === "stats") renderStatsTab();
       if (tab === "maps") renderMapsTab();
+      if (tab === "settings") renderSettingsTab();
     }
 
     function setViewMode(mode, notify = false) {
@@ -6286,6 +6287,53 @@
       }).join("");
     }
 
+    function renderChatEventAccountSelect(preferSaved = false) {
+      if (!appState) return;
+      const chatCard = $("settings-chat-event-card");
+      const chatSel = $("set-chat-event-acc");
+      const allowChatEvent = isFeatureAllowed("chat_event") || Boolean(currentAuth && currentAuth.is_admin);
+      if (chatCard) chatCard.style.display = allowChatEvent ? "flex" : "none";
+      if (!chatSel || document.activeElement === chatSel) return;
+
+      const s = appState.settings || {};
+      const savedVal = s.chat_event_account_id !== undefined && s.chat_event_account_id !== null
+        ? String(s.chat_event_account_id)
+        : "__auto__";
+      const prevVal = chatSel.dataset.hydrated === "1" && !preferSaved ? chatSel.value : savedVal;
+
+      const statusById = new Map((appState.statuses || []).map((st) => [st.id, st]));
+      const seen = new Set();
+      const accList = [];
+      for (const a of (appState.accounts || [])) {
+        if (!a || !a.id || seen.has(a.id)) continue;
+        seen.add(a.id);
+        const st = statusById.get(a.id);
+        accList.push({
+          id: a.id,
+          username: a.username || st?.username || a.id,
+          connected: Boolean(st && st.connected),
+        });
+      }
+      for (const st of (appState.statuses || [])) {
+        if (!st || !st.id || seen.has(st.id)) continue;
+        seen.add(st.id);
+        accList.push({
+          id: st.id,
+          username: st.username || st.id,
+          connected: Boolean(st.connected),
+        });
+      }
+
+      const accOpts = accList.map((a) => {
+        const icon = a.connected ? "🟢" : "⚪";
+        return `<option value="${esc(a.id)}">${icon} ${esc(a.username)}</option>`;
+      }).join("");
+      chatSel.innerHTML = `<option value="">Tắt • không tự chat</option><option value="__auto__">Tự động • 1 acc online duy nhất</option>${accOpts}`;
+      const hasOpt = [...chatSel.options].some((o) => o.value === prevVal);
+      chatSel.value = hasOpt ? prevVal : (([...chatSel.options].some((o) => o.value === savedVal)) ? savedVal : "__auto__");
+      chatSel.dataset.hydrated = "1";
+    }
+
     function renderSettingsTab() {
       if (!appState) return;
       const s = appState.settings;
@@ -6304,21 +6352,7 @@
       $("set-watchdog").checked = s.watchdog_enabled;
       $("set-wd-dist").value = s.watchdog_max_distance;
       $("set-wd-sec").value = s.watchdog_interval_secs;
-      const chatCard = $("settings-chat-event-card");
-      const chatSel = $("set-chat-event-acc");
-      const allowChatEvent = isFeatureAllowed("chat_event");
-      if (chatCard) chatCard.style.display = allowChatEvent ? "flex" : "none";
-      if (chatSel && document.activeElement !== chatSel) {
-        const curVal = s.chat_event_account_id !== undefined && s.chat_event_account_id !== null
-          ? String(s.chat_event_account_id)
-          : "__auto__";
-        const accOpts = (appState.accounts || []).map((a) =>
-          `<option value="${esc(a.id)}">${esc(a.username)}</option>`
-        ).join("");
-        chatSel.innerHTML = `<option value="">Tắt • không tự chat</option><option value="__auto__">Tự động • 1 acc online duy nhất</option>${accOpts}`;
-        const hasOpt = [...chatSel.options].some((o) => o.value === curVal);
-        chatSel.value = hasOpt ? curVal : "__auto__";
-      }
+      renderChatEventAccountSelect(true);
     }
 
     function renderConsoleSelects() {
@@ -6487,6 +6521,7 @@
         renderAccounts();
       }
       renderConsoleSelects();
+      renderChatEventAccountSelect(false);
       if (activeTab === "stats") renderStatsTab();
       if (isTaskTab(activeTab)) renderTasksTab(false);
       syncOpenGuiModalsFromState();
