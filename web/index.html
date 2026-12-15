@@ -3444,7 +3444,7 @@
         <button type="button" class="btn btn-dark btn-sm desktop-only" id="btn-top-view-toggle">☰ Chế độ Bảng</button>
         <button type="button" class="btn btn-gold btn-sm desktop-only" id="btn-open-mine" style="border:1px solid var(--gold);">⛏ Mine</button>
         <button type="button" class="btn btn-emerald btn-sm desktop-only" id="btn-open-farm" style="border:1px solid var(--gold);">⚔ Farm Mob</button>
-        <button type="button" class="btn btn-crimson btn-sm desktop-only" id="btn-open-collect" style="border:1px solid var(--gold);">📦 Gom đồ</button>
+        <button type="button" class="btn btn-crimson btn-sm desktop-only" id="btn-open-collect" style="border:1px solid var(--gold);">📦 Gom đồ: TẮT</button>
         <button type="button" class="btn btn-gold btn-sm desktop-only" id="btn-connect-all">▶ Connect All</button>
         <button type="button" class="btn btn-danger-dark btn-sm desktop-only" id="btn-stop-all">⏹ Stop All</button>
         <div class="user-menu-wrap" id="user-menu-wrap" style="display:none;">
@@ -4107,6 +4107,20 @@
                 </div>
               </div>
             </div>
+
+            <div class="panel-card" id="settings-chat-event-card" style="display:none;">
+              <h3>🎁 Auto Chat nhận Point</h3>
+              <div class="field">
+                <label for="set-chat-event-acc">Chọn 1 tài khoản duy nhất tự chat thật nhanh khi có thông báo thanh chat</label>
+                <select id="set-chat-event-acc" class="select">
+                  <option value="">Tắt • không tự chat</option>
+                  <option value="__auto__">Tự động • 1 acc online duy nhất</option>
+                </select>
+              </div>
+              <div style="font-size:11.5px; color:var(--ink-muted); line-height:1.45;">
+                Chỉ duy nhất 1 tài khoản được chọn phản hồi ngay lập tức khi thanh chat xuất hiện thông báo nhận Point. Chức năng này chỉ mở cho tài khoản quản trị viên.
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -4730,8 +4744,8 @@
       </div>
 
       <div class="modal-foot">
-        <button type="button" class="btn" data-close-modal="modal-collect">Hủy</button>
-        <button type="submit" class="btn btn-crimson">📦 Bắt đầu gom đồ</button>
+        <button type="button" class="btn" data-close-modal="modal-collect">Đóng</button>
+        <button type="submit" class="btn btn-crimson" id="btn-collect-toggle" data-running="0">📦 Bật Gom đồ</button>
       </div>
     </form>
   </div>
@@ -4773,6 +4787,18 @@
             <button type="button" class="btn btn-xs" id="btn-boss-acc-all">Chọn tất cả online</button>
           </div>
           <div class="farm-acc-list" id="farm-boss-acc-list" style="max-height:110px;"></div>
+          <div class="form-grid-2" style="align-items:center;">
+            <div class="toggle-box" style="margin:0;">
+              <label class="check-row" for="farm-boss-chase">
+                <input id="farm-boss-chase" type="checkbox" checked />
+                Tự di chuyển theo Boss / quái
+              </label>
+            </div>
+            <div class="field" id="farm-boss-chase-range-wrap" style="margin:0;">
+              <label for="farm-boss-chase-range">Tầm đuổi Farm Boss</label>
+              <input id="farm-boss-chase-range" class="input input-mono" type="text" inputmode="decimal" value="36" />
+            </div>
+          </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
             <button type="button" class="btn btn-crimson btn-sm" id="btn-boss-toggle" data-running="0">👹 Bắt đầu Farm Boss</button>
           </div>
@@ -4842,13 +4868,13 @@
           <div class="toggle-box">
             <label class="check-row" for="farm-chase">
               <input id="farm-chase" type="checkbox" />
-              Tự di chuyển đuổi theo quái
+              Tự di chuyển đuổi theo quái thường
             </label>
           </div>
         </div>
 
         <div class="field" id="farm-chase-range-wrap" style="display:none;">
-          <label for="farm-chase-range">Tầm đuổi theo quái</label>
+          <label for="farm-chase-range">Tầm đuổi Farm Quái</label>
           <input id="farm-chase-range" class="input input-mono" type="text" inputmode="decimal" value="12" />
         </div>
 
@@ -5000,7 +5026,7 @@
               <select id="admin-key-tier" class="select">
                 <option value="mini">🌱 Key Mini • Tối đa 5 acc • Khóa Guild, Enchant, Reforge, Nuker, Farm Boss, Skill kiếm, Auto Daily &amp; Auto Chat Point</option>
                 <option value="pro" selected>🔑 Key Pro • Tối đa 15 acc • Mở Enchant, Skill kiếm, Nuker &amp; Auto Daily • Khóa Guild, Reforge, Farm Boss &amp; Auto Chat Point</option>
-                <option value="premium">👑 Key Premium • Tối đa 20 acc • Mở toàn bộ tính năng • Không có quyền Admin</option>
+                <option value="premium">👑 Key Premium • Tối đa 20 acc • Mở toàn bộ tính năng trừ Auto Chat Point • Không có quyền Admin</option>
               </select>
             </div>
             <div class="form-grid-3">
@@ -5668,6 +5694,32 @@
       $("fc-running").textContent = c.running;
       $("fc-farming").textContent = c.farming;
       $("fc-stopped").textContent = c.stopped;
+      syncCollectToggleUI();
+    }
+
+    function syncCollectToggleUI() {
+      const collectingAccs = (appState && appState.statuses ? appState.statuses : [])
+        .filter((s) => s.connected && s.phase === "collecting");
+      const isCollecting = collectingAccs.length > 0;
+
+      const topBtn = $("btn-open-collect");
+      if (topBtn) {
+        topBtn.classList.remove("btn-emerald", "btn-crimson");
+        topBtn.classList.add(isCollecting ? "btn-emerald" : "btn-crimson");
+        topBtn.textContent = isCollecting
+          ? `📦 Gom đồ: BẬT • ${collectingAccs.length}`
+          : "📦 Gom đồ: TẮT";
+      }
+
+      const toggleBtn = $("btn-collect-toggle");
+      if (toggleBtn) {
+        toggleBtn.dataset.running = isCollecting ? "1" : "0";
+        toggleBtn.classList.remove("btn-emerald", "btn-crimson");
+        toggleBtn.classList.add(isCollecting ? "btn-emerald" : "btn-crimson");
+        toggleBtn.textContent = isCollecting
+          ? `✅ Gom đồ: BẬT • ${collectingAccs.length} acc • Bấm để tắt`
+          : "📦 Bật Gom đồ";
+      }
     }
 
     function getFilteredStatuses() {
@@ -6252,6 +6304,21 @@
       $("set-watchdog").checked = s.watchdog_enabled;
       $("set-wd-dist").value = s.watchdog_max_distance;
       $("set-wd-sec").value = s.watchdog_interval_secs;
+      const chatCard = $("settings-chat-event-card");
+      const chatSel = $("set-chat-event-acc");
+      const allowChatEvent = isFeatureAllowed("chat_event");
+      if (chatCard) chatCard.style.display = allowChatEvent ? "flex" : "none";
+      if (chatSel && document.activeElement !== chatSel) {
+        const curVal = s.chat_event_account_id !== undefined && s.chat_event_account_id !== null
+          ? String(s.chat_event_account_id)
+          : "__auto__";
+        const accOpts = (appState.accounts || []).map((a) =>
+          `<option value="${esc(a.id)}">${esc(a.username)}</option>`
+        ).join("");
+        chatSel.innerHTML = `<option value="">Tắt • không tự chat</option><option value="__auto__">Tự động • 1 acc online duy nhất</option>${accOpts}`;
+        const hasOpt = [...chatSel.options].some((o) => o.value === curVal);
+        chatSel.value = hasOpt ? curVal : "__auto__";
+      }
     }
 
     function renderConsoleSelects() {
@@ -7678,6 +7745,7 @@
       populateColViewAccounts();
       renderColLiveViewer(null);
       syncCollectFilterUI();
+      syncCollectToggleUI();
       openModal("modal-collect");
       // Auto-scan selected online bots' inventories silently
       const targetIds = getCollectTargetAccountIds();
@@ -9294,6 +9362,9 @@
       }
       $("farm-filter-wrap").style.display = $("farm-target-mode").value === "custom" ? "flex" : "none";
       $("farm-chase-range-wrap").style.display = $("farm-chase").checked ? "flex" : "none";
+      if ($("farm-boss-chase-range-wrap") && $("farm-boss-chase")) {
+        $("farm-boss-chase-range-wrap").style.display = $("farm-boss-chase").checked ? "flex" : "none";
+      }
       $("farm-skill-opts-wrap").style.display = (allowSkill && $("farm-auto-skill").checked) ? "grid" : "none";
     }
 
@@ -9377,6 +9448,8 @@
       $("farm-look").checked = f.look_at_target !== false;
       $("farm-chase").checked = Boolean(f.auto_chase);
       $("farm-chase-range").value = f.chase_range ?? 12;
+      if ($("farm-boss-chase")) $("farm-boss-chase").checked = f.boss_auto_chase !== false;
+      if ($("farm-boss-chase-range")) $("farm-boss-chase-range").value = f.boss_chase_range ?? 36;
       $("farm-auto-skill").checked = isFeatureAllowed("auto_skill") && Boolean(f.auto_skill);
       $("farm-skill-cd").value = f.skill_cooldown_secs ?? 12;
       $("farm-skill-range").value = f.skill_range ?? 12;
@@ -10619,6 +10692,7 @@
     $("btn-open-farm").addEventListener("click", openFarmModal);
     $("farm-target-mode").addEventListener("change", syncFarmModalFields);
     $("farm-chase").addEventListener("change", syncFarmModalFields);
+    if ($("farm-boss-chase")) $("farm-boss-chase").addEventListener("change", syncFarmModalFields);
     $("farm-auto-skill").addEventListener("change", syncFarmModalFields);
     $("btn-farm-all-on").addEventListener("click", async () => {
       try {
@@ -10654,7 +10728,30 @@
         return;
       }
       const mapId = $("farm-boss-map").value;
+      const parseNum = (id, def) => {
+        const v = parseFloat(String($(id).value).trim().replace(",", "."));
+        return Number.isFinite(v) ? v : def;
+      };
       try {
+        // Persist latest separated Farm Boss vs Farm Mob chase settings before starting Boss Farm
+        await apiPost("/api/farm/settings", {
+          attack_range: parseNum("farm-range", 4.2),
+          attacks_per_sec: parseNum("farm-aps", 3.0),
+          use_attack_cooldown: $("farm-cooldown").checked,
+          auto_equip_weapon: $("farm-auto-weapon").checked,
+          look_at_target: $("farm-look").checked,
+          target_mode: $("farm-target-mode").value,
+          target_filter: $("farm-target-filter").value.trim(),
+          max_targets_per_tick: parseInt($("farm-max-targets").value, 10) || 1,
+          priority: $("farm-priority").value,
+          auto_chase: $("farm-chase").checked,
+          chase_range: parseNum("farm-chase-range", 12),
+          boss_auto_chase: $("farm-boss-chase") ? $("farm-boss-chase").checked : true,
+          boss_chase_range: parseNum("farm-boss-chase-range", 36),
+          auto_skill: $("farm-auto-skill").checked,
+          skill_cooldown_secs: parseNum("farm-skill-cd", 12),
+          skill_range: parseNum("farm-skill-range", 12),
+        });
         const res = await apiPost("/api/farm/boss/start", { ids, map_id: mapId });
         setToggleBtnState(btn, true, "👹 Bắt đầu Farm Boss", "⏹ Đang Farm Boss • Bấm để dừng");
         toast(`Đã bắt đầu Farm Boss ${mapId.toUpperCase()} cho ${res.count} tài khoản!`, "ok");
@@ -10678,6 +10775,8 @@
         priority: $("farm-priority").value,
         auto_chase: $("farm-chase").checked,
         chase_range: parseNum("farm-chase-range", 12),
+        boss_auto_chase: $("farm-boss-chase") ? $("farm-boss-chase").checked : true,
+        boss_chase_range: parseNum("farm-boss-chase-range", 36),
         auto_skill: $("farm-auto-skill").checked,
         skill_cooldown_secs: parseNum("farm-skill-cd", 12),
         skill_range: parseNum("farm-skill-range", 12),
@@ -10728,6 +10827,22 @@
 
     $("form-collect").addEventListener("submit", async (e) => {
       e.preventDefault();
+      const toggleBtn = $("btn-collect-toggle");
+      if (toggleBtn && toggleBtn.dataset.running === "1") {
+        try {
+          const res = await apiPost("/api/collect/stop", { ids: [] });
+          toast(
+            res.count > 0
+              ? `Đã TẮT Gom đồ cho ${res.count} tài khoản — bot đang quay lại vị trí cũ!`
+              : "Không có tài khoản nào đang gom đồ.",
+            "info"
+          );
+          syncCollectToggleUI();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+        return;
+      }
       const parseNum = (id, def) => {
         const v = parseFloat(String($(id).value).trim().replace(",", "."));
         return Number.isFinite(v) ? v : def;
@@ -10785,8 +10900,8 @@
 
       try {
         const res = await apiPost("/api/collect/start", payload);
-        closeModal("modal-collect");
-        toast(`Đang chạy gom đồ cho ${res.count} tài khoản!`, "ok");
+        toast(`Đã BẬT Gom đồ cho ${res.count} tài khoản!`, "ok");
+        syncCollectToggleUI();
       } catch (err) {
         toast(err.message, "err");
       }
@@ -10955,6 +11070,9 @@
         watchdog_enabled: $("set-watchdog").checked,
         watchdog_max_distance: parseFloat($("set-wd-dist").value) || 6.0,
         watchdog_interval_secs: parseInt($("set-wd-sec").value, 10) || 10,
+        chat_event_account_id: $("set-chat-event-acc")
+          ? $("set-chat-event-acc").value
+          : ((appState && appState.settings && appState.settings.chat_event_account_id) || "__auto__"),
         farm: (appState && appState.settings && appState.settings.farm) || undefined,
         mine: (appState && appState.settings && appState.settings.mine) || undefined,
         tasks: (appState && appState.settings && appState.settings.tasks) || undefined,
@@ -11145,7 +11263,7 @@
       const isMiniTier = auth && auth.license_tier === "mini";
       const lockDescHtml = isMiniTier
         ? `Tài khoản của bạn đang dùng <strong style="color:var(--gold-light);">Key Mini</strong> — hỗ trợ tối đa 5 tài khoản và chưa mở khóa <strong>Guild</strong>, <strong>Auto Enchant</strong>, <strong>Reforge</strong>, <strong>Nuker</strong>, <strong>Farm Boss</strong>, <strong>Skill kiếm</strong>, <strong>Tự động nhận Daily</strong> &amp; <strong>Tự động chat lấy Point</strong>.`
-        : `Tài khoản của bạn đang dùng <strong style="color:var(--gold-light);">Key Pro</strong> — hỗ trợ tối đa 15 tài khoản (đã mở <strong>Auto Enchant</strong>, <strong>Nuker</strong>, <strong>Skill kiếm</strong>, <strong>Auto Daily</strong> &amp; <strong>Auto Chat Point</strong>) và chưa mở khóa <strong>Guild</strong>, <strong>Reforge</strong> &amp; <strong>Farm Boss</strong>.`;
+        : `Tài khoản của bạn đang dùng <strong style="color:var(--gold-light);">Key Pro</strong> — hỗ trợ tối đa 15 tài khoản (đã mở <strong>Auto Enchant</strong>, <strong>Nuker</strong>, <strong>Skill kiếm</strong> &amp; <strong>Auto Daily</strong>) và chưa mở khóa <strong>Guild</strong>, <strong>Reforge</strong>, <strong>Farm Boss</strong> &amp; <strong>Auto Chat Point</strong>.`;
       document.querySelectorAll(".tier-lock-desc").forEach((el) => {
         el.innerHTML = lockDescHtml;
       });
@@ -11187,6 +11305,12 @@
       if (bossBox) bossBox.style.opacity = allowBossFarm ? "1" : "0.6";
       const bossMapSel = $("farm-boss-map");
       if (bossMapSel) bossMapSel.disabled = !allowBossFarm;
+      const bossChaseChk = $("farm-boss-chase");
+      if (bossChaseChk) bossChaseChk.disabled = !allowBossFarm;
+      const bossChaseRange = $("farm-boss-chase-range");
+      if (bossChaseRange) bossChaseRange.disabled = !allowBossFarm;
+      const chatCard = $("settings-chat-event-card");
+      if (chatCard) chatCard.style.display = (auth && (auth.allow_chat_event || auth.license_tier === "admin")) ? "flex" : "none";
       const bossAccAllBtn = $("btn-boss-acc-all");
       if (bossAccAllBtn) bossAccAllBtn.disabled = !allowBossFarm;
       const bossToggleBtn = $("btn-boss-toggle");
@@ -11786,7 +11910,7 @@
       try {
         await apiPost("/api/admin/keys/tier", { key: keyCode, tier: nextTier });
         const msg = nextTier === "premium"
-          ? "Đã chuyển Key sang gói Premium • 20 acc, mở toàn bộ tính năng!"
+          ? "Đã chuyển Key sang gói Premium • 20 acc, mở toàn bộ tính năng trừ Auto Chat Point!"
           : nextTier === "mini"
           ? "Đã chuyển Key sang gói Mini • 5 acc, khóa Guild, Enchant, Reforge, Nuker, Farm Boss, Skill kiếm, Auto Daily & Auto Chat Point."
           : "Đã chuyển Key sang gói Pro • 15 acc, mở Enchant, Skill kiếm, Nuker & Auto Daily • khóa Guild, Reforge, Farm Boss & Auto Chat Point.";
