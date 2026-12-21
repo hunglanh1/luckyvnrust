@@ -205,6 +205,10 @@ pub struct FarmSettings {
     pub boss_auto_chase: bool,
     #[serde(default = "default_boss_chase_range")]
     pub boss_chase_range: f64,
+    #[serde(default = "default_true")]
+    pub dungeon_auto_chase: bool,
+    #[serde(default = "default_dungeon_chase_range")]
+    pub dungeon_chase_range: f64,
     #[serde(default)]
     pub auto_skill: bool,
     #[serde(default = "default_farm_skill_cooldown")]
@@ -234,6 +238,9 @@ fn default_farm_chase_range() -> f64 {
 fn default_boss_chase_range() -> f64 {
     36.0
 }
+fn default_dungeon_chase_range() -> f64 {
+    28.0
+}
 fn default_farm_skill_cooldown() -> f64 {
     12.0
 }
@@ -259,6 +266,8 @@ impl Default for FarmSettings {
             chase_range: default_farm_chase_range(),
             boss_auto_chase: true,
             boss_chase_range: default_boss_chase_range(),
+            dungeon_auto_chase: true,
+            dungeon_chase_range: default_dungeon_chase_range(),
             auto_skill: false,
             skill_cooldown_secs: default_farm_skill_cooldown(),
             skill_range: default_farm_skill_range(),
@@ -988,6 +997,46 @@ pub struct BossFarmStopReq {
     pub ids: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct DungeonScanReq {
+    pub account_id: String,
+    #[serde(default = "default_dungeon_map_id")]
+    pub map_id: String,
+}
+
+fn default_dungeon_map_id() -> String {
+    "noel".to_string()
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DungeonGuiDto {
+    pub account_id: String,
+    pub username: String,
+    pub map_id: String,
+    pub title: String,
+    pub rows: usize,
+    pub slots: Vec<Option<InventoryItemDto>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DungeonStartReq {
+    #[serde(default)]
+    pub ids: Vec<String>,
+    #[serde(default = "default_dungeon_map_id")]
+    pub map_id: String,
+    pub difficulty_slot: usize,
+    #[serde(default)]
+    pub difficulty_name: String,
+    #[serde(default)]
+    pub confirm_slot: Option<usize>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DungeonStopReq {
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ReversePortalMineRoute {
     warp_map_id: &'static str,
@@ -1148,6 +1197,9 @@ pub struct AccountStatusDto {
     pub killaura_active: bool,
     pub farm_weapon: Option<String>,
     pub boss_farm_map: Option<String>,
+    pub dungeon_map: Option<String>,
+    pub dungeon_stage: Option<u8>,
+    pub dungeon_stage_text: Option<String>,
     pub nuker_mode: bool,
     pub nuker_active: bool,
     pub mine_tool: Option<String>,
@@ -1528,6 +1580,13 @@ struct AccountRuntimeInner {
     afk_points: u32,
     farm_weapon: Option<String>,
     boss_farm_map: Option<String>,
+    dungeon_map: Option<String>,
+    dungeon_stage: Option<u8>,
+    dungeon_stage_text: Option<String>,
+    dungeon_enemies_left: Option<u32>,
+    dungeon_completed: bool,
+    #[allow(dead_code)]
+    dungeon_stage_updated_at: Option<Instant>,
     mine_tool_name: Option<String>,
     nuker_mined_count: u64,
     money: Option<String>,
@@ -1598,6 +1657,12 @@ impl Default for AccountRuntimeInner {
             afk_points: 0,
             farm_weapon: None,
             boss_farm_map: None,
+            dungeon_map: None,
+            dungeon_stage: None,
+            dungeon_stage_text: None,
+            dungeon_enemies_left: None,
+            dungeon_completed: false,
+            dungeon_stage_updated_at: None,
             mine_tool_name: None,
             nuker_mined_count: 0,
             money: None,
@@ -1709,6 +1774,7 @@ fn sync_power_profile_for_phase_with_min_vd(
             }
             "mob_farming" => (20, 20, 3),
             "boss_farming" => (20, 20, 4),
+            "dungeon" => (25, 20, 4),
             "farming" => {
                 if runner.inner.lock().autoclick_need_block {
                     (20, 20, 2)
@@ -1807,9 +1873,14 @@ impl AccountRunner {
             h.abort();
         }
         rt.boss_farm_map = None;
+        rt.dungeon_map = None;
+        rt.dungeon_stage = None;
+        rt.dungeon_stage_text = None;
+        rt.dungeon_enemies_left = None;
+        rt.dungeon_completed = false;
         if matches!(
             rt.phase.as_str(),
-            "guild_task" | "enchanting" | "reforging" | "boss_farming"
+            "guild_task" | "enchanting" | "reforging" | "boss_farming" | "dungeon"
         ) {
             rt.phase = "online".to_string();
         }
@@ -1841,6 +1912,11 @@ impl AccountRunner {
         rt.startup_daily_scheduled = false;
         rt.manual_idle = false;
         rt.boss_farm_map = None;
+        rt.dungeon_map = None;
+        rt.dungeon_stage = None;
+        rt.dungeon_stage_text = None;
+        rt.dungeon_enemies_left = None;
+        rt.dungeon_completed = false;
         rt.thoi_gian_autoclick_cuoi = Instant::now();
         rt.session_id = rt.session_id.wrapping_add(1);
         if let Some(h) = rt.anti_afk_task.take() {
@@ -2290,6 +2366,17 @@ impl BotManager {
                 }
             }
 
+            let (dungeon_map, dungeon_stage, dungeon_stage_text) = if let Some(r) = runner {
+                let rt = r.inner.lock();
+                (
+                    rt.dungeon_map.clone(),
+                    rt.dungeon_stage,
+                    rt.dungeon_stage_text.clone(),
+                )
+            } else {
+                (None, None, None)
+            };
+
             if running {
                 counts.running += 1;
             } else {
@@ -2301,6 +2388,7 @@ impl BotManager {
             if phase == "farming"
                 || phase == "mob_farming"
                 || phase == "boss_farming"
+                || phase == "dungeon"
                 || phase == "nuker"
             {
                 counts.farming += 1;
@@ -2335,6 +2423,9 @@ impl BotManager {
                 killaura_active,
                 farm_weapon,
                 boss_farm_map,
+                dungeon_map,
+                dungeon_stage,
+                dungeon_stage_text,
                 nuker_mode: acc.nuker_mode,
                 nuker_active,
                 mine_tool,
@@ -3154,6 +3245,7 @@ impl BotManager {
         farm.max_targets_per_tick = farm.max_targets_per_tick.clamp(1, 5);
         farm.chase_range = farm.chase_range.clamp(4.0, 32.0);
         farm.boss_chase_range = farm.boss_chase_range.clamp(4.0, 36.0);
+        farm.dungeon_chase_range = farm.dungeon_chase_range.clamp(4.0, 45.0);
         farm.skill_cooldown_secs = farm.skill_cooldown_secs.clamp(1.0, 120.0);
         farm.skill_range = farm.skill_range.clamp(2.0, 32.0);
         farm.target_filter = farm.target_filter.trim().to_string();
@@ -3708,6 +3800,316 @@ impl BotManager {
             }
             if let Some(acc) = self.get_account(&id) {
                 self.log_acc(&id, &acc.username, "warn", "⏹ Đã dừng Farm Boss.");
+            }
+            stopped += 1;
+        }
+        self.emit_state();
+        Ok(stopped)
+    }
+
+    pub async fn scan_dungeon_gui(
+        self: &Arc<Self>,
+        req: DungeonScanReq,
+    ) -> Result<DungeonGuiDto, String> {
+        let map_id = if req.map_id.trim().is_empty() {
+            "noel".to_string()
+        } else {
+            req.map_id.trim().to_ascii_lowercase()
+        };
+        if map_id != "noel" {
+            return Err("Hiện tại chỉ hỗ trợ Dungeon Map Noel.".to_string());
+        }
+
+        let (client, runner, session_id, username) = self.active_client(&req.account_id)?;
+        let was_server_ac = {
+            let rt = runner.inner.lock();
+            rt.autoclick_sent && !rt.autoclick_need_block
+        };
+        runner.cancel_active_task();
+        runner.task_cancelled.store(false, Ordering::SeqCst);
+        {
+            let mut rt = runner.inner.lock();
+            rt.dang_thuc_thi_vao_dao = true;
+            rt.waiting_for_warp_menu = false;
+            rt.manual_idle = true;
+        }
+        self.emit_state();
+
+        let scan_res = async {
+            stop_pathfinding_clean(&client).await;
+            if was_server_ac && runner.is_session_valid(&client, session_id) {
+                stop_autoclick_for_nuker_return(&client, self, &runner, session_id, Some(true))
+                    .await;
+            }
+            if !runner.is_session_valid(&client, session_id) {
+                return Err(format!("{username} đã ngắt kết nối."));
+            }
+
+            // Ensure account is inside BoxMining cluster and warped to Map 1
+            if is_at_hub(client.position()) {
+                let entered =
+                    ensure_in_boxmining_cluster(&client, self, &runner, session_id, true).await;
+                if !entered || !runner.is_session_valid(&client, session_id) {
+                    return Err(format!(
+                        "{username} chưa vào được cụm BoxMining để quét /dungeon."
+                    ));
+                }
+            }
+            let at_map1 = return_to_sanh_via_spawn(
+                &client,
+                self,
+                &runner,
+                session_id,
+                &req.account_id,
+                &username,
+                "Quét Dungeon Noel",
+            )
+            .await;
+            if !at_map1 && runner.is_session_valid(&client, session_id) {
+                let _ = warp_to_map_slot_direct(
+                    &client,
+                    self,
+                    &runner,
+                    session_id,
+                    10,
+                    "MAP 1",
+                    &req.account_id,
+                    &username,
+                )
+                .await;
+            }
+            if !runner.is_session_valid(&client, session_id) {
+                return Err(format!("{username} đã ngắt kết nối sau khi về Map 1."));
+            }
+
+            let h = client.get_inventory();
+            if h.id() != 0 {
+                h.close();
+                sleep(Duration::from_millis(250)).await;
+            }
+
+            client
+                .ecs
+                .lock()
+                .entity_mut(client.entity)
+                .insert(WaitingForInventoryOpen);
+            client.chat("/dungeon".to_string());
+            self.log_acc(
+                &req.account_id,
+                &username,
+                "system",
+                "🏰 Đã về Map 1 — gửi lệnh /dungeon để quét bảng chọn độ khó 9×4...",
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut opened = false;
+            while Instant::now() < deadline {
+                sleep(Duration::from_millis(120)).await;
+                if !runner.is_session_valid(&client, session_id) {
+                    return Err(format!("{username} đã ngắt kết nối."));
+                }
+                let still_waiting = client
+                    .ecs
+                    .lock()
+                    .get::<WaitingForInventoryOpen>(client.entity)
+                    .is_some();
+                let has_items = client.get_component::<Inventory>().is_some_and(|inv| {
+                    if inv.id == 0 {
+                        return false;
+                    }
+                    let Some(cmenu) = &inv.container_menu else {
+                        return false;
+                    };
+                    let all_slots = cmenu.slots();
+                    let player_start = all_slots.len().saturating_sub(36);
+                    player_start >= 9 && all_slots.iter().take(player_start).any(|s| !s.is_empty())
+                });
+                if !still_waiting && has_items {
+                    opened = true;
+                    break;
+                }
+            }
+
+            if !opened {
+                let has_container = client
+                    .get_component::<Inventory>()
+                    .is_some_and(|inv| inv.id != 0 && inv.container_menu.is_some());
+                if !has_container {
+                    return Err(format!(
+                        "Không mở được bảng /dungeon cho {username} (hết thời gian chờ)."
+                    ));
+                }
+            }
+
+            sleep(Duration::from_millis(320)).await;
+
+            let (title, mut slots) = {
+                let inv = client
+                    .get_component::<Inventory>()
+                    .ok_or_else(|| format!("Không đọc được bảng /dungeon của {username}"))?;
+                let Some(cmenu) = &inv.container_menu else {
+                    return Err(format!("Bảng /dungeon của {username} đã đóng."));
+                };
+                let title = inv
+                    .container_menu_title
+                    .as_ref()
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "Dungeon".to_string());
+                let all_slots = cmenu.slots();
+                let player_start = all_slots.len().saturating_sub(36);
+                let mut out = Vec::with_capacity(player_start.max(36));
+                for (i, s) in all_slots.iter().take(player_start).enumerate() {
+                    out.push(item_stack_to_dto(i, s));
+                }
+                (title, out)
+            };
+
+            let target_len = if slots.len() <= 36 {
+                36
+            } else {
+                slots.len().div_ceil(9) * 9
+            };
+            while slots.len() < target_len {
+                slots.push(None);
+            }
+            let rows = (slots.len() / 9).max(4);
+
+            let h2 = client.get_inventory();
+            if h2.id() != 0 {
+                h2.close();
+                sleep(Duration::from_millis(160)).await;
+            }
+
+            self.log_acc(
+                &req.account_id,
+                &username,
+                "success",
+                format!(
+                    "🏰 Đã quét xong bảng /dungeon [{}] (9×{rows}) — hãy chọn độ khó để vào Map Noel!",
+                    strip_mc_colors(&title)
+                ),
+            );
+
+            Ok(DungeonGuiDto {
+                account_id: req.account_id.clone(),
+                username: username.clone(),
+                map_id: map_id.clone(),
+                title,
+                rows,
+                slots,
+            })
+        }
+        .await;
+
+        {
+            let mut rt = runner.inner.lock();
+            if rt.session_id == session_id {
+                rt.dang_thuc_thi_vao_dao = false;
+                if rt.phase != "dungeon" {
+                    rt.phase = "online".to_string();
+                }
+            }
+        }
+        self.emit_state();
+        scan_res
+    }
+
+    pub fn start_dungeon_task(
+        self: &Arc<Self>,
+        req: DungeonStartReq,
+    ) -> Result<usize, String> {
+        let map_id = if req.map_id.trim().is_empty() {
+            "noel".to_string()
+        } else {
+            req.map_id.trim().to_ascii_lowercase()
+        };
+        if map_id != "noel" {
+            return Err("Hiện tại chỉ hỗ trợ Dungeon Map Noel.".to_string());
+        }
+
+        let target_ids: Vec<String> = if req.ids.is_empty() {
+            let store = self.store.lock();
+            store.accounts.iter().map(|a| a.id.clone()).collect()
+        } else {
+            req.ids
+        };
+
+        let confirm_slot_0based = req
+            .confirm_slot
+            .map(|s| s.saturating_sub(1))
+            .unwrap_or(22usize);
+
+        let mut started = 0usize;
+        for id in target_ids {
+            let Ok((client, runner, session_id, username)) = self.active_client(&id) else {
+                continue;
+            };
+            started += 1;
+            let diff_label = if req.difficulty_name.trim().is_empty() {
+                format!("ô #{}", req.difficulty_slot + 1)
+            } else {
+                format!("{} (ô #{})", req.difficulty_name.trim(), req.difficulty_slot + 1)
+            };
+            self.log_acc(
+                &id,
+                &username,
+                "system",
+                format!(
+                    "❄ Bắt đầu Dungeon Map Noel — độ khó [{diff_label}], tự bấm ô #{} để vào Dungeon!",
+                    confirm_slot_0based + 1
+                ),
+            );
+            spawn_dungeon_task(
+                client,
+                Arc::clone(self),
+                runner,
+                session_id,
+                req.difficulty_slot,
+                req.difficulty_name.clone(),
+                confirm_slot_0based,
+            );
+        }
+
+        if started == 0 {
+            return Err("Chưa có tài khoản nào đang online để chạy Dungeon.".to_string());
+        }
+        self.emit_state();
+        Ok(started)
+    }
+
+    pub fn stop_dungeon_task(&self, ids: Vec<String>) -> Result<usize, String> {
+        let target_ids: Vec<String> = if ids.is_empty() {
+            let store = self.store.lock();
+            store.accounts.iter().map(|a| a.id.clone()).collect()
+        } else {
+            ids
+        };
+
+        let mut stopped = 0usize;
+        for id in target_ids {
+            let Some(runner) = self.runners.lock().get(&id).cloned() else {
+                continue;
+            };
+            let is_dungeon = {
+                let rt = runner.inner.lock();
+                rt.dungeon_map.is_some() || rt.phase == "dungeon"
+            };
+            if !is_dungeon {
+                continue;
+            }
+            runner.cancel_active_task();
+            {
+                let mut rt = runner.inner.lock();
+                rt.dungeon_map = None;
+                rt.dungeon_stage = None;
+                rt.dungeon_stage_text = None;
+                rt.dungeon_enemies_left = None;
+                rt.dungeon_completed = false;
+                rt.phase = "online".to_string();
+                rt.manual_idle = true;
+            }
+            if let Some(acc) = self.get_account(&id) {
+                self.log_acc(&id, &acc.username, "warn", "⏹ Đã dừng Dungeon.");
             }
             stopped += 1;
         }
@@ -7078,6 +7480,7 @@ fn start_position_watchdog(bot: Client, manager: Arc<BotManager>, runner: Arc<Ac
                         | "enchanting"
                         | "reforging"
                         | "boss_farming"
+                        | "dungeon"
                 )
             {
                 stationary_since = None;
@@ -15359,6 +15762,1346 @@ async fn run_boss_farm_flow(
 }
 
 // ============================================================================
+// DUNGEON ENGINE: MAP NOEL (10 STAGES + PARKOUR + BOSS)
+// ============================================================================
+
+const NOEL_STAGE_ANCHORS: [(u8, Coord, bool); 9] = [
+    (1, Coord { x: 2028.4, y: 61.0, z: 14054.6 }, false),
+    (2, Coord { x: 2065.622, y: 60.0, z: 14112.3 }, false),
+    (3, Coord { x: 2030.44, y: 56.0, z: 14164.251 }, false),
+    (4, Coord { x: 2073.565, y: 58.0, z: 14222.098 }, false),
+    (5, Coord { x: 2138.132, y: 56.0, z: 14266.502 }, false),
+    (6, Coord { x: 2138.132, y: 56.0, z: 14266.502 }, false),
+    (7, Coord { x: 2171.877, y: 60.0, z: 14221.185 }, false),
+    (8, Coord { x: 2208.489, y: 69.0, z: 14185.502 }, false),
+    (9, Coord { x: 2228.809, y: 48.0, z: 14206.505 }, true),
+];
+
+const NOEL_PARKOUR_JUMPS: [(Coord, Coord); 7] = [
+    (
+        Coord { x: 2228.567, y: 47.0, z: 14192.236 },
+        Coord { x: 2228.658, y: 47.0, z: 14188.3 },
+    ),
+    (
+        Coord { x: 2230.458, y: 49.0, z: 14185.301 },
+        Coord { x: 2230.535, y: 49.0, z: 14181.103 },
+    ),
+    (
+        Coord { x: 2231.126, y: 49.0, z: 14177.781 },
+        Coord { x: 2231.588, y: 49.0, z: 14174.3 },
+    ),
+    (
+        Coord { x: 2231.631, y: 50.0, z: 14170.903 },
+        Coord { x: 2231.548, y: 50.0, z: 14167.149 },
+    ),
+    (
+        Coord { x: 2233.089, y: 50.0, z: 14163.958 },
+        Coord { x: 2230.886, y: 50.0, z: 14160.503 },
+    ),
+    (
+        Coord { x: 2233.359, y: 51.0, z: 14157.063 },
+        Coord { x: 2233.545, y: 51.0, z: 14152.943 },
+    ),
+    (
+        Coord { x: 2233.544, y: 51.0, z: 14149.671 },
+        Coord { x: 2233.559, y: 51.0, z: 14146.348 },
+    ),
+];
+
+const NOEL_BOSS_COORD: Coord = Coord {
+    x: 2237.585,
+    y: 55.0,
+    z: 14125.534,
+};
+
+fn is_in_noel_dungeon_area(pos: Vec3) -> bool {
+    pos.z > 12000.0 && pos.x > 1500.0 && pos.x < 3000.0
+}
+
+fn extract_leading_u32(s: &str) -> Option<u32> {
+    let trimmed = s.trim_start();
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+fn extract_trailing_u32(s: &str) -> Option<u32> {
+    let trimmed = s.trim_end();
+    let rev_digits: String = trimmed
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if rev_digits.is_empty() {
+        None
+    } else {
+        let fwd: String = rev_digits.chars().rev().collect();
+        fwd.parse::<u32>().ok()
+    }
+}
+
+fn parse_dungeon_hud_text(raw: &str, source: &str, rt: &mut AccountRuntimeInner) -> bool {
+    let clean = strip_mc_colors(raw);
+    if clean.is_empty() {
+        return false;
+    }
+    let norm = normalize_mc_font(&clean).to_lowercase();
+    let mut changed = false;
+
+    // 1. Parse "HOÀN TẤT KHU X!" (Title when stage X is cleared -> advance to stage X + 1!)
+    for kw in ["hoàn tất khu ", "hoan tat khu ", "hoàn thành khu ", "hoan thanh khu "] {
+        if let Some(idx) = norm.find(kw)
+            && let Some(done_num) = extract_leading_u32(&norm[idx + kw.len()..])
+            && (1..=10).contains(&done_num)
+        {
+            if done_num >= 10 {
+                if !rt.dungeon_completed {
+                    rt.dungeon_completed = true;
+                    rt.dungeon_stage = Some(10);
+                    rt.dungeon_stage_text = Some("🏆 Hoàn tất Dungeon Noel!".to_string());
+                    rt.dungeon_stage_updated_at = Some(Instant::now());
+                    changed = true;
+                }
+            } else {
+                let next_stage = (done_num as u8) + 1;
+                let prev = rt.dungeon_stage.unwrap_or(1);
+                if next_stage > prev {
+                    rt.dungeon_stage = Some(next_stage);
+                    rt.dungeon_stage_updated_at = Some(Instant::now());
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // 2. Parse "Ải X/10" or "Ải X:" (from BossBar or Title)
+    for kw in ["ải ", "ai "] {
+        let mut search_from = 0usize;
+        while let Some(rel) = norm[search_from..].find(kw) {
+            let pos = search_from + rel + kw.len();
+            if let Some(stage_num) = extract_leading_u32(&norm[pos..])
+                && (1..=10).contains(&stage_num)
+            {
+                let st = stage_num as u8;
+                let prev = rt.dungeon_stage.unwrap_or(0);
+                if st > prev || (prev == 0 && st >= 1) {
+                    rt.dungeon_stage = Some(st);
+                    rt.dungeon_stage_updated_at = Some(Instant::now());
+                    changed = true;
+                }
+                break;
+            }
+            search_from = pos;
+        }
+    }
+
+    // 3. Parse enemy count ("14 enemies" or "(14 con)")
+    for kw in [" enemies", " enemy", " con)"] {
+        if let Some(idx) = norm.find(kw)
+            && let Some(cnt) = extract_trailing_u32(&norm[..idx])
+        {
+            if rt.dungeon_enemies_left != Some(cnt) {
+                rt.dungeon_enemies_left = Some(cnt);
+                changed = true;
+            }
+            break;
+        }
+    }
+
+    // 4. Victory / completion keywords
+    if norm.contains("hoàn tất dungeon")
+        || norm.contains("hoan tat dungeon")
+        || norm.contains("hoàn thành dungeon")
+        || norm.contains("hoan thanh dungeon")
+        || norm.contains("chiến thắng dungeon")
+        || norm.contains("chien thang dungeon")
+    {
+        if !rt.dungeon_completed {
+            rt.dungeon_completed = true;
+            rt.dungeon_stage_text = Some("🏆 Hoàn tất Dungeon Noel!".to_string());
+            changed = true;
+        }
+    }
+
+    // 5. Store readable BossBar text for live UI display
+    if source == "bossbar"
+        && (norm.contains("ải ")
+            || norm.contains("ai ")
+            || norm.contains("enemies")
+            || norm.contains("left"))
+    {
+        if rt.dungeon_stage_text.as_deref() != Some(clean.as_str()) {
+            rt.dungeon_stage_text = Some(clean);
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+fn handle_dungeon_hud_packet(
+    runner: &Arc<AccountRunner>,
+    manager: &Arc<BotManager>,
+    raw: &str,
+    source: &str,
+) {
+    let should_emit = {
+        let mut rt = runner.inner.lock();
+        if rt.phase != "dungeon" && rt.dungeon_map.is_none() {
+            false
+        } else {
+            let changed = parse_dungeon_hud_text(raw, source, &mut rt);
+            if changed && rt.last_score_emit.elapsed() >= Duration::from_millis(900) {
+                rt.last_score_emit = Instant::now();
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if should_emit {
+        manager.emit_state();
+    }
+}
+
+fn is_valid_dungeon_entity(
+    ent: &NearbyEntity,
+    bot_entity: azalea::ecs::entity::Entity,
+    anchor: Vec3,
+    max_radius: f64,
+) -> bool {
+    if ent.entity == bot_entity || ent.is_dead || ent.hp <= 0.0 {
+        return false;
+    }
+    if matches!(
+        ent.kind.as_str(),
+        "player"
+            | "armor_stand"
+            | "villager"
+            | "wandering_trader"
+            | "interaction"
+            | "item"
+            | "experience_orb"
+            | "item_frame"
+            | "glow_item_frame"
+            | "painting"
+            | "leash_knot"
+            | "marker"
+            | "text_display"
+            | "item_display"
+            | "block_display"
+    ) {
+        return false;
+    }
+    let dx = ent.pos.x - anchor.x;
+    let dz = ent.pos.z - anchor.z;
+    let dy = (ent.pos.y - anchor.y).abs();
+    (dx * dx + dz * dz).sqrt() <= max_radius && dy <= 18.0
+}
+
+fn is_glass_pane_stack(stack: &ItemStack) -> bool {
+    if stack.is_empty() {
+        return true;
+    }
+    let id = kind_path(stack.kind());
+    id.ends_with("_stained_glass_pane") || id == "glass_pane" || id == "barrier"
+}
+
+/// Probes the live platform behind `takeoff` to determine safe sprint run-up distance
+/// AND probes forward from `takeoff` along `(ux, uz)` to locate the exact physical block edge.
+fn probe_parkour_runup_and_edge(
+    bot: &Client,
+    takeoff: Coord,
+    landing: Coord,
+) -> (Vec3, Vec3, f64, f64) {
+    let dx = landing.x - takeoff.x;
+    let dz = landing.z - takeoff.z;
+    let hlen = (dx * dx + dz * dz).sqrt().max(0.01);
+    let ux = dx / hlen;
+    let uz = dz / hlen;
+    let ty = takeoff.y.floor() as i32;
+
+    let world = bot.world();
+    let guard = world.read();
+
+    let has_safe_floor_at = |x: f64, z: f64| -> bool {
+        let bp = BlockPos::new(x.floor() as i32, ty, z.floor() as i32);
+        if !is_dry_standable_at(&guard, bp) {
+            return false;
+        }
+        for (ox, oz) in [(-0.22, -0.22), (0.22, -0.22), (-0.22, 0.22), (0.22, 0.22)] {
+            let fbp = BlockPos::new((x + ox).floor() as i32, ty - 1, (z + oz).floor() as i32);
+            if !guard
+                .get_block_state(fbp)
+                .is_some_and(is_solid_blocking_state)
+            {
+                return false;
+            }
+        }
+        true
+    };
+
+    let mut best_back = 0.0_f64;
+    let mut step = 0.20_f64;
+    while step <= 2.05 {
+        let rx = takeoff.x - ux * step;
+        let rz = takeoff.z - uz * step;
+        if has_safe_floor_at(rx, rz) {
+            best_back = step;
+        } else {
+            break;
+        }
+        step += 0.20;
+    }
+    let safe_back = (best_back - 0.15).max(0.0);
+    let runup = Vec3::new(takeoff.x - ux * safe_back, takeoff.y, takeoff.z - uz * safe_back);
+
+    let mut edge_fwd = 0.0_f64;
+    let mut fstep = 0.10_f64;
+    while fstep <= 1.45 {
+        let fx = takeoff.x + ux * fstep;
+        let fz = takeoff.z + uz * fstep;
+        let fbp = BlockPos::new(fx.floor() as i32, ty - 1, fz.floor() as i32);
+        if guard
+            .get_block_state(fbp)
+            .is_some_and(is_solid_blocking_state)
+        {
+            edge_fwd = fstep;
+        } else {
+            break;
+        }
+        fstep += 0.10;
+    }
+    let edge = Vec3::new(takeoff.x + ux * edge_fwd, takeoff.y, takeoff.z + uz * edge_fwd);
+
+    (runup, edge, ux, uz)
+}
+
+/// Precision sprint-runup + edge-triggered parkour jump from `takeoff` to `landing`.
+#[allow(clippy::too_many_arguments)]
+async fn execute_parkour_sprint_jump(
+    bot: &Client,
+    manager: &Arc<BotManager>,
+    runner: &Arc<AccountRunner>,
+    session_id: u64,
+    takeoff: Coord,
+    landing: Coord,
+    jump_num: usize,
+) -> bool {
+    let takeoff_vec = takeoff.to_vec3();
+    let landing_vec = landing.to_vec3();
+
+    {
+        let p = bot.position();
+        let h_land = ((p.x - landing_vec.x).powi(2) + (p.z - landing_vec.z).powi(2)).sqrt();
+        if h_land <= 1.25 && (p.y - landing_vec.y).abs() <= 0.9 {
+            return true;
+        }
+    }
+
+    {
+        let p = bot.position();
+        let h_take = ((p.x - takeoff_vec.x).powi(2) + (p.z - takeoff_vec.z).powi(2)).sqrt();
+        if h_take > 0.70 || (p.y - takeoff_vec.y).abs() > 0.85 {
+            let label = format!("điểm lấy đà Parkour #{jump_num}");
+            let _ = navigate_to_coord(bot, manager, runner, session_id, takeoff, 0.50, &label).await;
+            if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+                return false;
+            }
+        }
+    }
+
+    stop_pathfinding_clean(bot).await;
+    apply_bot_power_profile(bot, runner, 30, 20, 4);
+
+    let (runup_vec, edge_vec, ux, uz) = probe_parkour_runup_and_edge(bot, takeoff, landing);
+    let back_len = ((runup_vec.x - takeoff_vec.x).powi(2) + (runup_vec.z - takeoff_vec.z).powi(2)).sqrt();
+
+    if back_len >= 0.35 {
+        let align_started = Instant::now();
+        while align_started.elapsed() < Duration::from_millis(1400) {
+            if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+                bot.walk(WalkDirection::None);
+                disable_sprint(bot);
+                return false;
+            }
+            let p = bot.position();
+            if p.y < takeoff_vec.y - 0.8 {
+                bot.walk(WalkDirection::None);
+                disable_sprint(bot);
+                return false;
+            }
+            let hr = ((p.x - runup_vec.x).powi(2) + (p.z - runup_vec.z).powi(2)).sqrt();
+            if hr <= 0.25 {
+                break;
+            }
+            bot.look_at(Vec3::new(runup_vec.x, p.y + 1.62, runup_vec.z));
+            bot.walk(WalkDirection::Forward);
+            sleep(Duration::from_millis(30)).await;
+        }
+        bot.walk(WalkDirection::None);
+        disable_sprint(bot);
+    }
+
+    sleep(Duration::from_millis(120)).await;
+    if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+        return false;
+    }
+    let aim_start = bot.position();
+    bot.look_at(Vec3::new(landing_vec.x, aim_start.y + 1.62, landing_vec.z));
+    sleep(Duration::from_millis(70)).await;
+
+    let min_safe_y = takeoff_vec.y.min(landing_vec.y) - 2.2;
+    let jump_started = Instant::now();
+    let mut jumped = false;
+    let mut jumped_at = Instant::now();
+    let mut landed_ok = false;
+
+    bot.sprint(SprintDirection::Forward);
+
+    while jump_started.elapsed() < Duration::from_millis(2000) {
+        if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+            break;
+        }
+        let pos = bot.position();
+        if pos.y < min_safe_y {
+            break;
+        }
+
+        let on_ground = bot
+            .get_component::<azalea::entity::Physics>()
+            .is_some_and(|p| p.on_ground());
+        let horiz_land = ((pos.x - landing_vec.x).powi(2) + (pos.z - landing_vec.z).powi(2)).sqrt();
+
+        bot.look_at(Vec3::new(landing_vec.x, pos.y + 1.62, landing_vec.z));
+        bot.sprint(SprintDirection::Forward);
+
+        if !jumped {
+            let s_edge = (pos.x - edge_vec.x) * ux + (pos.z - edge_vec.z) * uz;
+            let ahead_empty = {
+                let fx = pos.x + ux * 0.30;
+                let fz = pos.z + uz * 0.30;
+                let fbp = BlockPos::new(
+                    fx.floor() as i32,
+                    takeoff.y.floor() as i32 - 1,
+                    fz.floor() as i32,
+                );
+                let world = bot.world();
+                let guard = world.read();
+                !guard
+                    .get_block_state(fbp)
+                    .is_some_and(is_solid_blocking_state)
+            };
+            if on_ground && (s_edge >= -0.14 || (ahead_empty && s_edge >= -0.45)) {
+                bot.jump();
+                jumped = true;
+                jumped_at = Instant::now();
+            }
+        } else if jumped_at.elapsed() >= Duration::from_millis(220) {
+            if horiz_land <= 0.72 && pos.y >= landing_vec.y - 0.65 {
+                bot.walk(WalkDirection::None);
+                disable_sprint(bot);
+                sleep(Duration::from_millis(160)).await;
+                let settled = bot.position();
+                let sh = ((settled.x - landing_vec.x).powi(2)
+                    + (settled.z - landing_vec.z).powi(2))
+                .sqrt();
+                if settled.y >= landing_vec.y - 0.85 && sh <= 1.85 {
+                    landed_ok = true;
+                }
+                break;
+            }
+            if on_ground && horiz_land <= 1.65 && pos.y >= landing_vec.y - 0.65 {
+                bot.walk(WalkDirection::None);
+                disable_sprint(bot);
+                sleep(Duration::from_millis(140)).await;
+                let settled = bot.position();
+                if settled.y >= landing_vec.y - 0.85 {
+                    landed_ok = true;
+                }
+                break;
+            }
+        }
+
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    bot.walk(WalkDirection::None);
+    disable_sprint(bot);
+    landed_ok
+}
+
+fn spawn_dungeon_task(
+    bot: Client,
+    manager: Arc<BotManager>,
+    runner: Arc<AccountRunner>,
+    session_id: u64,
+    difficulty_slot: usize,
+    difficulty_name: String,
+    confirm_slot: usize,
+) {
+    let was_server_ac = {
+        let rt = runner.inner.lock();
+        rt.autoclick_sent && !rt.autoclick_need_block
+    };
+    runner.cancel_active_task();
+    runner.task_cancelled.store(false, Ordering::SeqCst);
+    {
+        let mut rt = runner.inner.lock();
+        if rt.session_id != session_id {
+            return;
+        }
+        rt.manual_idle = false;
+        rt.dungeon_map = Some("noel".to_string());
+        rt.dungeon_stage = Some(1);
+        rt.dungeon_stage_text = Some("❄ Đang vào Dungeon Noel...".to_string());
+        rt.dungeon_enemies_left = None;
+        rt.dungeon_completed = false;
+        rt.dungeon_stage_updated_at = Some(Instant::now());
+        rt.phase = "dungeon".to_string();
+    }
+    manager.emit_state();
+
+    let mgr = Arc::clone(&manager);
+    let rnr = Arc::clone(&runner);
+    let handle = tokio::spawn(async move {
+        run_noel_dungeon_flow(
+            bot,
+            mgr,
+            rnr,
+            session_id,
+            was_server_ac,
+            difficulty_slot,
+            difficulty_name,
+            confirm_slot,
+        )
+        .await;
+    });
+    runner.inner.lock().active_task_handle = Some(handle);
+}
+
+/// Runs multi-target Kill Aura + Auto Skill + separated Dungeon Chase at `anchor`
+/// until either `rt.dungeon_stage > current_stage`, `rt.dungeon_completed`, or the bot leaves Dungeon.
+#[allow(clippy::too_many_arguments)]
+async fn run_dungeon_stage_combat(
+    bot: &Client,
+    manager: &Arc<BotManager>,
+    runner: &Arc<AccountRunner>,
+    session_id: u64,
+    acc_id: &str,
+    username: &str,
+    current_stage: u8,
+    anchor: Coord,
+    is_boss_stage: bool,
+) -> bool {
+    let anchor_vec = anchor.to_vec3();
+    let mut last_equip_check = Instant::now() - Duration::from_secs(10);
+    let mut last_attack_at = Instant::now() - Duration::from_secs(10);
+    let mut last_chase_at = Instant::now() - Duration::from_secs(10);
+    let mut last_skill_at = Instant::now() - Duration::from_secs(120);
+    let mut last_mob_seen_at = Instant::now();
+    let mut chasing = false;
+    let mut loop_delay = Duration::from_millis(100);
+
+    loop {
+        sleep(loop_delay).await;
+        if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+            stop_pathfinding_clean(bot).await;
+            return false;
+        }
+
+        if !is_in_noel_dungeon_area(bot.position()) {
+            stop_pathfinding_clean(bot).await;
+            return false;
+        }
+
+        let (hud_stage, hud_completed) = {
+            let rt = runner.inner.lock();
+            (rt.dungeon_stage.unwrap_or(current_stage), rt.dungeon_completed)
+        };
+        if hud_completed {
+            stop_pathfinding_clean(bot).await;
+            return true;
+        }
+        if !is_boss_stage && hud_stage > current_stage {
+            stop_pathfinding_clean(bot).await;
+            return true;
+        }
+
+        let has_open_gui = bot
+            .get_component::<Inventory>()
+            .is_some_and(|inv| inv.id != 0);
+        if has_open_gui {
+            loop_delay = Duration::from_millis(300);
+            continue;
+        }
+
+        let farm = manager.get_settings().farm;
+
+        if farm.auto_equip_weapon && last_equip_check.elapsed() >= Duration::from_millis(4500) {
+            last_equip_check = Instant::now();
+            if let Some(wname) = equip_strongest_weapon(bot).await {
+                let changed = {
+                    let mut rt = runner.inner.lock();
+                    if rt.farm_weapon.as_deref() != Some(wname.as_str()) {
+                        rt.farm_weapon = Some(wname.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    manager.log_acc(
+                        acc_id,
+                        username,
+                        "system",
+                        format!("❄ Dungeon: đã trang bị vũ khí mạnh nhất [{wname}]."),
+                    );
+                    manager.emit_state();
+                }
+            }
+        }
+
+        let chase_range = farm.dungeon_chase_range.clamp(4.0, 45.0);
+        let arena_radius = chase_range.max(18.0) + 10.0;
+        let skill_scan_range = farm.skill_range.clamp(2.0, 32.0).max(farm.attack_range);
+
+        let living = safe_nearest_entities::<(
+            With<AbstractLiving>,
+            Without<EntityPlayer>,
+            Without<ArmorStand>,
+            Without<Dead>,
+        )>(bot);
+
+        let mut in_range: Vec<NearbyEntity> = Vec::new();
+        let mut out_of_range: Vec<NearbyEntity> = Vec::new();
+        let mut nearest_skill: Option<NearbyEntity> = None;
+
+        for ent in living {
+            if !is_valid_dungeon_entity(&ent, bot.entity, anchor_vec, arena_radius) {
+                continue;
+            }
+            if farm.auto_skill
+                && ent.dist <= skill_scan_range
+                && nearest_skill.as_ref().is_none_or(|n| ent.dist < n.dist)
+            {
+                nearest_skill = Some(ent.clone());
+            }
+            if ent.dist <= farm.attack_range {
+                in_range.push(ent);
+            } else if farm.dungeon_auto_chase && ent.dist <= chase_range {
+                out_of_range.push(ent);
+            }
+        }
+
+        if farm.auto_skill
+            && let Some(skill_target) = nearest_skill
+        {
+            let cd = Duration::from_secs_f64(farm.skill_cooldown_secs.clamp(1.0, 120.0));
+            if last_skill_at.elapsed() >= cd && is_holding_sword(bot) {
+                if farm.look_at_target {
+                    bot.look_at(skill_target.pos);
+                }
+                right_click_held_item(bot);
+                last_skill_at = Instant::now();
+            }
+        }
+
+        if !in_range.is_empty() {
+            apply_bot_power_profile(bot, runner, 25, 20, 4);
+            if chasing {
+                safe_force_stop_pathfinding(bot);
+                bot.walk(WalkDirection::None);
+                disable_sprint(bot);
+                chasing = false;
+            }
+            last_mob_seen_at = Instant::now();
+
+            if farm.priority == "lowest_hp" {
+                in_range.sort_by(|a, b| {
+                    a.hp.partial_cmp(&b.hp)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal))
+                });
+            } else {
+                in_range.sort_by(|a, b| a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal));
+            }
+
+            let min_interval = Duration::from_secs_f64(1.0 / farm.attacks_per_sec.clamp(0.5, 20.0));
+            let cooldown_ok =
+                !farm.use_attack_cooldown || bot.attack_cooldown_remaining_ticks() == 0;
+            if last_attack_at.elapsed() >= min_interval && cooldown_ok {
+                let count = farm.max_targets_per_tick.clamp(1, 5).max(3);
+                for target in in_range.into_iter().take(count) {
+                    if farm.look_at_target {
+                        bot.look_at(target.pos);
+                    }
+                    bot.attack(target.entity);
+                }
+                last_attack_at = Instant::now();
+            }
+            let pace_ms =
+                ((1000.0 / farm.attacks_per_sec.clamp(0.5, 20.0)) * 0.5).clamp(45.0, 120.0) as u64;
+            loop_delay = Duration::from_millis(pace_ms);
+        } else if !out_of_range.is_empty() {
+            apply_bot_power_profile(bot, runner, 25, 20, 4);
+            last_mob_seen_at = Instant::now();
+            out_of_range.sort_by(|a, b| {
+                a.dist
+                    .partial_cmp(&b.dist)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let target = &out_of_range[0];
+            if last_chase_at.elapsed() >= Duration::from_millis(650) || !chasing {
+                last_chase_at = Instant::now();
+                chasing = true;
+                let stop_radius = (farm.attack_range - 0.65).max(1.5) as f32;
+                bot.start_goto_with_opts(
+                    RadiusGoal::new(target.pos, stop_radius),
+                    PathfinderOpts::new()
+                        .allow_mining(false)
+                        .retry_on_no_path(false),
+                );
+            }
+            loop_delay = Duration::from_millis(120);
+        } else {
+            if chasing {
+                stop_pathfinding_clean(bot).await;
+                chasing = false;
+            }
+            let cur = bot.position();
+            if cur.distance_to(anchor_vec) > 2.2
+                && last_mob_seen_at.elapsed() >= Duration::from_millis(750)
+            {
+                let label = format!("điểm gốc Ải {current_stage} Dungeon Noel");
+                let _ = navigate_to_coord(bot, manager, runner, session_id, anchor, 1.3, &label).await;
+                loop_delay = Duration::from_millis(160);
+            } else {
+                loop_delay = Duration::from_millis(220);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_noel_dungeon_flow(
+    bot: Client,
+    manager: Arc<BotManager>,
+    runner: Arc<AccountRunner>,
+    session_id: u64,
+    was_server_ac: bool,
+    difficulty_slot: usize,
+    difficulty_name: String,
+    confirm_slot: usize,
+) {
+    let Some(acc) = manager.get_account(&runner.account_id) else {
+        return;
+    };
+    let acc_id = acc.id.clone();
+    let username = acc.username.clone();
+
+    stop_pathfinding_clean(&bot).await;
+    if was_server_ac && runner.is_session_valid(&bot, session_id) {
+        stop_autoclick_for_nuker_return(&bot, &manager, &runner, session_id, Some(true)).await;
+    }
+
+    let cleanup = |mgr: &Arc<BotManager>, rnr: &Arc<AccountRunner>, sid: u64, client: &Client| {
+        if rnr.is_session_valid(client, sid) {
+            client.set_anti_knockback(mgr.get_settings().anti_knockback_enabled, 0.0, 0.0);
+        }
+        let mut rt = rnr.inner.lock();
+        if rt.session_id == sid {
+            rt.active_task_handle = None;
+            rt.dungeon_map = None;
+            rt.dungeon_stage = None;
+            rt.dungeon_stage_text = None;
+            rt.dungeon_enemies_left = None;
+            rt.dungeon_completed = false;
+            if rt.phase == "dungeon" {
+                rt.phase = "online".to_string();
+            }
+        }
+        drop(rt);
+        mgr.emit_state();
+    };
+
+    // STEP 1: Enter Noel Dungeon (unless already inside!)
+    if !is_in_noel_dungeon_area(bot.position()) {
+        if is_at_hub(bot.position()) {
+            let entered_cluster =
+                ensure_in_boxmining_cluster(&bot, &manager, &runner, session_id, true).await;
+            if !entered_cluster || !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                cleanup(&manager, &runner, session_id, &bot);
+                return;
+            }
+        }
+
+        let at_map1 = return_to_sanh_via_spawn(
+            &bot,
+            &manager,
+            &runner,
+            session_id,
+            &acc_id,
+            &username,
+            "Dungeon Noel",
+        )
+        .await;
+        if !at_map1 && runner.is_session_valid(&bot, session_id) && !runner.is_task_cancelled() {
+            let _ = warp_to_map_slot_direct(
+                &bot,
+                &manager,
+                &runner,
+                session_id,
+                10,
+                "MAP 1",
+                &acc_id,
+                &username,
+            )
+            .await;
+        }
+        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+            cleanup(&manager, &runner, session_id, &bot);
+            return;
+        }
+
+        let h_old = bot.get_inventory();
+        if h_old.id() != 0 {
+            h_old.close();
+            sleep(Duration::from_millis(250)).await;
+        }
+
+        let prev_waiting_warp = {
+            let mut rt = runner.inner.lock();
+            let prev = rt.waiting_for_warp_menu;
+            rt.waiting_for_warp_menu = false;
+            prev
+        };
+        bot.ecs
+            .lock()
+            .entity_mut(bot.entity)
+            .insert(WaitingForInventoryOpen);
+        bot.chat("/dungeon".to_string());
+        manager.log_acc(
+            &acc_id,
+            &username,
+            "system",
+            "🏰 Đã gửi /dungeon tại Map 1 — chờ bảng 9×4 mở ra để chọn độ khó...",
+        );
+
+        let open_deadline = Instant::now() + Duration::from_secs(6);
+        let mut gui_opened = false;
+        while Instant::now() < open_deadline {
+            sleep(Duration::from_millis(120)).await;
+            if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                runner.inner.lock().waiting_for_warp_menu = prev_waiting_warp;
+                cleanup(&manager, &runner, session_id, &bot);
+                return;
+            }
+            let still_waiting = bot
+                .ecs
+                .lock()
+                .get::<WaitingForInventoryOpen>(bot.entity)
+                .is_some();
+            let ready = bot.get_component::<Inventory>().is_some_and(|inv| {
+                if inv.id == 0 {
+                    return false;
+                }
+                let Some(cmenu) = &inv.container_menu else {
+                    return false;
+                };
+                let all_slots = cmenu.slots();
+                let player_start = all_slots.len().saturating_sub(36);
+                player_start >= 9 && all_slots.iter().take(player_start).any(|s| !s.is_empty())
+            });
+            if !still_waiting && ready {
+                gui_opened = true;
+                break;
+            }
+        }
+        runner.inner.lock().waiting_for_warp_menu = prev_waiting_warp;
+
+        if !gui_opened {
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "error",
+                "🏰 Không mở được bảng /dungeon sau 6 giây — đã dừng Dungeon.",
+            );
+            cleanup(&manager, &runner, session_id, &bot);
+            return;
+        }
+
+        sleep(Duration::from_millis(280)).await;
+
+        let (click_diff_slot, before_inv_id, before_confirm_item) = {
+            let inv = bot.get_component::<Inventory>();
+            let mut chosen = difficulty_slot;
+            let mut cid = 0i32;
+            let mut prev_c = String::new();
+            if let Some(inv) = inv {
+                cid = inv.id;
+                if let Some(cmenu) = &inv.container_menu {
+                    let all = cmenu.slots();
+                    let p_start = all.len().saturating_sub(36);
+                    let at_req = all.get(difficulty_slot).filter(|s| !is_glass_pane_stack(s));
+                    if at_req.is_none() && !difficulty_name.trim().is_empty() {
+                        let needle = normalize_mc_font(&strip_mc_colors(&difficulty_name))
+                            .to_lowercase();
+                        for (i, s) in all.iter().take(p_start).enumerate() {
+                            if is_glass_pane_stack(s) {
+                                continue;
+                            }
+                            let joined = collect_stack_text_lines(s).join(" ").to_lowercase();
+                            if normalize_mc_font(&joined).contains(&needle) {
+                                chosen = i;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(s) = all.get(confirm_slot) {
+                        prev_c = format!("{}:{}", kind_path(s.kind()), collect_stack_text_lines(s).join("|"));
+                    }
+                }
+            }
+            (chosen, cid, prev_c)
+        };
+
+        let handle = bot.get_inventory();
+        if handle.id() != 0 {
+            handle.left_click(click_diff_slot);
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "system",
+                format!(
+                    "🏰 Đã bấm chọn độ khó ở ô #{} — chờ cập nhật rồi tự bấm ô #{} để vào Dungeon...",
+                    click_diff_slot + 1,
+                    confirm_slot + 1
+                ),
+            );
+        }
+
+        let wait_upd = Instant::now() + Duration::from_millis(1600);
+        while Instant::now() < wait_upd {
+            sleep(Duration::from_millis(120)).await;
+            if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                cleanup(&manager, &runner, session_id, &bot);
+                return;
+            }
+            if is_in_noel_dungeon_area(bot.position()) {
+                break;
+            }
+            let updated = bot.get_component::<Inventory>().is_some_and(|inv| {
+                if inv.id != 0 && inv.id != before_inv_id {
+                    return true;
+                }
+                if let Some(cmenu) = &inv.container_menu
+                    && let Some(s) = cmenu.slots().get(confirm_slot)
+                {
+                    let cur_c = format!(
+                        "{}:{}",
+                        kind_path(s.kind()),
+                        collect_stack_text_lines(s).join("|")
+                    );
+                    return cur_c != prev_c && !is_glass_pane_stack(s);
+                }
+                false
+            });
+            if updated {
+                sleep(Duration::from_millis(220)).await;
+                break;
+            }
+        }
+
+        let pos_before_enter = bot.position();
+        if !is_in_noel_dungeon_area(pos_before_enter) {
+            for enter_try in 1..=2 {
+                if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                    cleanup(&manager, &runner, session_id, &bot);
+                    return;
+                }
+                let actual_enter_slot: usize = bot
+                    .get_component::<Inventory>()
+                    .and_then(|inv| inv.container_menu.as_ref().map(|m| m.slots().to_vec()))
+                    .map(|all| {
+                        let primary_ok = all
+                            .get(confirm_slot)
+                            .is_some_and(|s| !is_glass_pane_stack(s));
+                        if primary_ok {
+                            confirm_slot
+                        } else if confirm_slot == 22usize
+                            && all.get(23usize).is_some_and(|s| !is_glass_pane_stack(s))
+                        {
+                            23usize
+                        } else {
+                            confirm_slot
+                        }
+                    })
+                    .unwrap_or(confirm_slot);
+
+                let h_enter = bot.get_inventory();
+                if h_enter.id() != 0 {
+                    h_enter.left_click(actual_enter_slot);
+                    manager.log_acc(
+                        &acc_id,
+                        &username,
+                        "system",
+                        format!(
+                            "🏰 Đã bấm ô #{} để vào Dungeon Map Noel (lần {enter_try}/2)...",
+                            actual_enter_slot + 1
+                        ),
+                    );
+                }
+
+                let tp_deadline = Instant::now() + Duration::from_millis(3800);
+                let mut teleported = false;
+                while Instant::now() < tp_deadline {
+                    sleep(Duration::from_millis(140)).await;
+                    if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                        cleanup(&manager, &runner, session_id, &bot);
+                        return;
+                    }
+                    let cp = bot.position();
+                    if is_in_noel_dungeon_area(cp) || cp.distance_to(pos_before_enter) > 50.0 {
+                        teleported = true;
+                        break;
+                    }
+                }
+                if teleported {
+                    break;
+                }
+            }
+        }
+
+        if !is_in_noel_dungeon_area(bot.position()) {
+            let h_c = bot.get_inventory();
+            if h_c.id() != 0 {
+                h_c.close();
+            }
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "error",
+                "🏰 Chưa dịch chuyển được vào Dungeon Map Noel sau khi bấm ô 23 — hãy kiểm tra vé/điều kiện vào Dungeon.",
+            );
+            cleanup(&manager, &runner, session_id, &bot);
+            return;
+        }
+
+        let chunk_wait = Instant::now() + Duration::from_millis(1600);
+        while Instant::now() < chunk_wait {
+            let cp = bot.position();
+            let cbp = BlockPos::new(
+                cp.x.floor() as i32,
+                cp.y.floor() as i32,
+                cp.z.floor() as i32,
+            );
+            if is_chunk_loaded_at(&bot, cbp) {
+                sleep(Duration::from_millis(250)).await;
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        manager.log_acc(
+            &acc_id,
+            &username,
+            "success",
+            "❄ Đã vào Dungeon Map Noel! Bắt đầu vượt 10 ải tự động...",
+        );
+    }
+
+    // STEP 2: Stages 1 -> 9 (Stage 5 & 6 share the exact same anchor!)
+    let mut stage: u8 = runner.inner.lock().dungeon_stage.unwrap_or(1).clamp(1, 10);
+    let mut last_stage_anchor: Option<Coord> = None;
+
+    while stage <= 9 {
+        if !runner.is_session_valid(&bot, session_id)
+            || runner.is_task_cancelled()
+            || !is_in_noel_dungeon_area(bot.position())
+        {
+            break;
+        }
+
+        let Some(&(_, anchor, allow_high_drop)) =
+            NOEL_STAGE_ANCHORS.iter().find(|(s, _, _)| *s == stage)
+        else {
+            break;
+        };
+
+        {
+            let mut rt = runner.inner.lock();
+            rt.dungeon_stage = Some(stage);
+            if rt.dungeon_stage_text.is_none() {
+                rt.dungeon_stage_text = Some(format!("❄ Ải {stage}/10"));
+            }
+        }
+        manager.emit_state();
+
+        let same_as_prev = last_stage_anchor == Some(anchor);
+        if same_as_prev {
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "system",
+                format!(
+                    "❄ Ải {stage}/10 dùng chung tọa độ ({:.2}, {:.0}, {:.2}) — tiếp tục quét & đánh quái tại chỗ!",
+                    anchor.x, anchor.y, anchor.z
+                ),
+            );
+        } else {
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "system",
+                format!(
+                    "❄ Di chuyển tới Ải {stage}/10 ({:.2}, {:.0}, {:.2}){}...",
+                    anchor.x,
+                    anchor.y,
+                    anchor.z,
+                    if allow_high_drop {
+                        " • cho phép nhảy xuống bỏ qua velocity"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            let label = format!("Ải {stage} Dungeon Noel");
+            let _ = navigate_to_coord_opts(
+                &bot,
+                &manager,
+                &runner,
+                session_id,
+                anchor,
+                1.4,
+                &label,
+                allow_high_drop,
+            )
+            .await;
+        }
+        last_stage_anchor = Some(anchor);
+
+        if !runner.is_session_valid(&bot, session_id)
+            || runner.is_task_cancelled()
+            || !is_in_noel_dungeon_area(bot.position())
+        {
+            break;
+        }
+
+        let advanced = run_dungeon_stage_combat(
+            &bot,
+            &manager,
+            &runner,
+            session_id,
+            &acc_id,
+            &username,
+            stage,
+            anchor,
+            false,
+        )
+        .await;
+        if !advanced {
+            break;
+        }
+
+        let (hud_stage, hud_completed) = {
+            let rt = runner.inner.lock();
+            (rt.dungeon_stage.unwrap_or(stage + 1), rt.dungeon_completed)
+        };
+        if hud_completed {
+            break;
+        }
+        let next_stage = hud_stage.max(stage + 1).min(10);
+        manager.log_acc(
+            &acc_id,
+            &username,
+            "success",
+            format!("❄ Đã hoàn tất Ải {stage}/10 — chuyển sang Ải {next_stage}/10!"),
+        );
+        stage = next_stage;
+    }
+
+    // STEP 3: Stage 10 — Parkour (7 jumps) -> Boss at (2237.585, 55, 14125.534)
+    if stage == 10
+        && runner.is_session_valid(&bot, session_id)
+        && !runner.is_task_cancelled()
+        && is_in_noel_dungeon_area(bot.position())
+        && !runner.inner.lock().dungeon_completed
+    {
+        {
+            let mut rt = runner.inner.lock();
+            rt.dungeon_stage = Some(10);
+            if rt.dungeon_stage_text.is_none() {
+                rt.dungeon_stage_text = Some("❄ Ải 10/10 • Parkour & Boss".to_string());
+            }
+        }
+        manager.emit_state();
+
+        let boss_vec = NOEL_BOSS_COORD.to_vec3();
+        if bot.position().distance_to(boss_vec) > 18.0 {
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "system",
+                "❄ Ải 10/10: bắt đầu vượt 7 bước Parkour để tới khu Boss...",
+            );
+            bot.set_anti_knockback(true, 0.0, 0.0);
+
+            let mut jump_idx: usize = 0;
+            let mut total_attempts: u32 = 0;
+            while jump_idx < NOEL_PARKOUR_JUMPS.len() && total_attempts < 28 {
+                if !runner.is_session_valid(&bot, session_id)
+                    || runner.is_task_cancelled()
+                    || !is_in_noel_dungeon_area(bot.position())
+                    || runner.inner.lock().dungeon_completed
+                {
+                    break;
+                }
+                if bot.position().distance_to(boss_vec) <= 18.0 {
+                    break;
+                }
+
+                let p_now = bot.position();
+                let (_, land_coord) = NOEL_PARKOUR_JUMPS[jump_idx];
+                if p_now.z < land_coord.z - 0.8 && p_now.y >= land_coord.y - 0.8 {
+                    jump_idx += 1;
+                    continue;
+                }
+
+                total_attempts += 1;
+                let (takeoff, landing) = NOEL_PARKOUR_JUMPS[jump_idx];
+                manager.log_acc(
+                    &acc_id,
+                    &username,
+                    "system",
+                    format!(
+                        "🏃 Parkour {}/{}: lấy đà ({:.2}, {:.0}, {:.2}) → nhảy sang ({:.2}, {:.0}, {:.2})...",
+                        jump_idx + 1,
+                        NOEL_PARKOUR_JUMPS.len(),
+                        takeoff.x,
+                        takeoff.y,
+                        takeoff.z,
+                        landing.x,
+                        landing.y,
+                        landing.z
+                    ),
+                );
+
+                let ok = execute_parkour_sprint_jump(
+                    &bot,
+                    &manager,
+                    &runner,
+                    session_id,
+                    takeoff,
+                    landing,
+                    jump_idx + 1,
+                )
+                .await;
+
+                if ok {
+                    jump_idx += 1;
+                } else {
+                    sleep(Duration::from_millis(550)).await;
+                    if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                        break;
+                    }
+                    let cp = bot.position();
+                    let mut best_j = 0usize;
+                    let mut best_d = f64::MAX;
+                    for (j, (tk, _)) in NOEL_PARKOUR_JUMPS.iter().enumerate() {
+                        let d = cp.distance_to(tk.to_vec3());
+                        if d < best_d {
+                            best_d = d;
+                            best_j = j;
+                        }
+                    }
+                    manager.log_acc(
+                        &acc_id,
+                        &username,
+                        "warn",
+                        format!(
+                            "🏃 Parkour bước #{} bị hụt — tự động thử lại từ bước #{}...",
+                            jump_idx + 1,
+                            best_j + 1
+                        ),
+                    );
+                    jump_idx = best_j;
+                }
+            }
+
+            if runner.is_session_valid(&bot, session_id) {
+                bot.set_anti_knockback(manager.get_settings().anti_knockback_enabled, 0.0, 0.0);
+            }
+        }
+
+        if runner.is_session_valid(&bot, session_id)
+            && !runner.is_task_cancelled()
+            && is_in_noel_dungeon_area(bot.position())
+            && !runner.inner.lock().dungeon_completed
+        {
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "system",
+                format!(
+                    "👹 Đã vượt Parkour — di chuyển tới Boss Ải 10 ({:.3}, {:.0}, {:.3})!",
+                    NOEL_BOSS_COORD.x, NOEL_BOSS_COORD.y, NOEL_BOSS_COORD.z
+                ),
+            );
+            let _ = navigate_to_coord(
+                &bot,
+                &manager,
+                &runner,
+                session_id,
+                NOEL_BOSS_COORD,
+                1.5,
+                "Boss Ải 10 Dungeon Noel",
+            )
+            .await;
+
+            if runner.is_session_valid(&bot, session_id)
+                && !runner.is_task_cancelled()
+                && is_in_noel_dungeon_area(bot.position())
+            {
+                manager.log_acc(
+                    &acc_id,
+                    &username,
+                    "success",
+                    "👹 Đã tới khu Boss Ải 10 — bắt đầu đánh Boss Dungeon Noel!",
+                );
+                let _ = run_dungeon_stage_combat(
+                    &bot,
+                    &manager,
+                    &runner,
+                    session_id,
+                    &acc_id,
+                    &username,
+                    10,
+                    NOEL_BOSS_COORD,
+                    true,
+                )
+                .await;
+            }
+        }
+    }
+
+    if runner.is_session_valid(&bot, session_id) && !runner.is_task_cancelled() {
+        manager.log_acc(
+            &acc_id,
+            &username,
+            "success",
+            "🏆 Đã kết thúc lượt chạy Dungeon Map Noel!",
+        );
+    }
+
+    stop_pathfinding_clean(&bot).await;
+    cleanup(&manager, &runner, session_id, &bot);
+}
+
+// ============================================================================
 // TASKS ENGINE: GUILD MISSIONS, ENCHANT & REFORGE
 // ============================================================================
 
@@ -21487,6 +23230,27 @@ async fn handle_event(bot: Client, event: Event, state: AzaleaState) -> eyre::Re
                     if p.container_id != 0 && p.items.get(22).is_some_and(|s| !s.is_empty()) {
                         runner.slot22_seq.fetch_add(1, Ordering::SeqCst);
                     }
+                }
+                ClientboundGamePacket::BossEvent(p) => {
+                    match &p.operation {
+                        azalea::protocol::packets::game::c_boss_event::Operation::Add(add) => {
+                            let text = add.name.to_string();
+                            handle_dungeon_hud_packet(&runner, &manager, &text, "bossbar");
+                        }
+                        azalea::protocol::packets::game::c_boss_event::Operation::UpdateName(name) => {
+                            let text = name.to_string();
+                            handle_dungeon_hud_packet(&runner, &manager, &text, "bossbar");
+                        }
+                        _ => {}
+                    }
+                }
+                ClientboundGamePacket::SetTitleText(p) => {
+                    let text = p.text.to_string();
+                    handle_dungeon_hud_packet(&runner, &manager, &text, "title");
+                }
+                ClientboundGamePacket::SetSubtitleText(p) => {
+                    let text = p.text.to_string();
+                    handle_dungeon_hud_packet(&runner, &manager, &text, "subtitle");
                 }
                 ClientboundGamePacket::SetExperience(exp) => {
                     let progress = if exp.experience_progress.is_finite() {

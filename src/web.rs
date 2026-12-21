@@ -19,8 +19,9 @@ use crate::{
     },
     bot::{
         AccountConfig, BossFarmStartReq, BossFarmStopReq, BotManager, BroadcastMsg,
-        CollectRequest, DropSlotReq, EnchantRunReq, FarmSettings, GlobalSettings, GuildRunReq,
-        MapConfig, MineSettings, ReforgeRunReq, ScanCollectReq, TaskSettings,
+        CollectRequest, DropSlotReq, DungeonScanReq, DungeonStartReq, DungeonStopReq,
+        EnchantRunReq, FarmSettings, GlobalSettings, GuildRunReq, MapConfig, MineSettings,
+        ReforgeRunReq, ScanCollectReq, TaskSettings,
     },
 };
 
@@ -1094,6 +1095,27 @@ async fn handle_connection(stream: TcpStream, hub: Arc<AppHub>) -> std::io::Resu
         },
         ("POST", "/api/farm/boss/stop") => match serde_json::from_slice::<BossFarmStopReq>(&body) {
             Ok(req) => match manager.stop_boss_farm_task(req.ids) {
+                Ok(count) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "count": count })).await,
+                Err(err) => write_err(&mut stream, err).await,
+            },
+            Err(err) => write_err(&mut stream, format!("JSON không hợp lệ: {err}")).await,
+        },
+        ("POST", "/api/dungeon/scan") => match serde_json::from_slice::<DungeonScanReq>(&body) {
+            Ok(req) => match manager.scan_dungeon_gui(req).await {
+                Ok(gui) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "gui": gui })).await,
+                Err(err) => write_err(&mut stream, err).await,
+            },
+            Err(err) => write_err(&mut stream, format!("JSON không hợp lệ: {err}")).await,
+        },
+        ("POST", "/api/dungeon/start") => match serde_json::from_slice::<DungeonStartReq>(&body) {
+            Ok(req) => match manager.start_dungeon_task(req) {
+                Ok(count) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "count": count })).await,
+                Err(err) => write_err(&mut stream, err).await,
+            },
+            Err(err) => write_err(&mut stream, format!("JSON không hợp lệ: {err}")).await,
+        },
+        ("POST", "/api/dungeon/stop") => match serde_json::from_slice::<DungeonStopReq>(&body) {
+            Ok(req) => match manager.stop_dungeon_task(req.ids) {
                 Ok(count) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "count": count })).await,
                 Err(err) => write_err(&mut stream, err).await,
             },
