@@ -849,7 +849,7 @@
       white-space: nowrap;
     }
 
-    .status-badge.farming, .status-badge.online, .status-badge.afk, .status-badge.mob_farming, .status-badge.boss_farming, .status-badge.standing {
+    .status-badge.farming, .status-badge.online, .status-badge.afk, .status-badge.mob_farming, .status-badge.boss_farming, .status-badge.dungeon, .status-badge.standing {
       background: var(--emerald-bg);
       color: var(--emerald);
       border: 1px solid rgba(23, 102, 65, 0.35);
@@ -1715,6 +1715,51 @@
       background: linear-gradient(155deg, rgba(143, 20, 30, 0.78), rgba(55, 8, 13, 0.94));
       border: 2px solid var(--gold-light);
       box-shadow: 0 0 0 1px rgba(235, 202, 134, 0.5);
+    }
+
+    .dungeon-map-card {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1.5px solid var(--border-gold);
+      background: linear-gradient(135deg, rgba(20, 46, 74, 0.92), rgba(14, 24, 38, 0.95));
+      color: var(--cream);
+      cursor: pointer;
+      text-align: left;
+      transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    .dungeon-map-card:hover {
+      border-color: var(--gold-light);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+      transform: translateY(-1px);
+    }
+    .dungeon-map-card.active {
+      border-color: #7dd3fc;
+      box-shadow: 0 0 0 2px rgba(125, 211, 252, 0.35);
+    }
+    .dungeon-gui-grid {
+      display: grid;
+      grid-template-columns: repeat(9, minmax(34px, 46px));
+      gap: 4px;
+      justify-content: center;
+      padding: 10px;
+      background: rgba(16, 13, 12, 0.9);
+      border: 1px solid var(--border-gold);
+      border-radius: 10px;
+      overflow-x: auto;
+    }
+    .dungeon-gui-grid .mc-slot {
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      position: relative;
+    }
+    .dungeon-gui-grid .mc-slot.dungeon-slot-picked {
+      border-color: #38bdf8 !important;
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.65), inset 0 0 12px rgba(56, 189, 248, 0.35);
     }
 
     .mc-slot.col-locked-slot {
@@ -3443,6 +3488,7 @@
       <div class="topbar-right">
         <button type="button" class="btn btn-dark btn-sm desktop-only" id="btn-top-view-toggle">☰ Chế độ Bảng</button>
         <button type="button" class="btn btn-gold btn-sm desktop-only" id="btn-open-mine" style="border:1px solid var(--gold);">⛏ Mine</button>
+        <button type="button" class="btn btn-dark btn-sm desktop-only" id="btn-open-dungeon" style="border:1px solid var(--gold);">🏰 Dungeon</button>
         <button type="button" class="btn btn-emerald btn-sm desktop-only" id="btn-open-farm" style="border:1px solid var(--gold);">⚔ Farm Mob</button>
         <button type="button" class="btn btn-crimson btn-sm desktop-only" id="btn-open-collect" style="border:1px solid var(--gold);">📦 Gom đồ: TẮT</button>
         <button type="button" class="btn btn-gold btn-sm desktop-only" id="btn-connect-all">▶ Connect All</button>
@@ -3474,6 +3520,7 @@
     <!-- MOBILE QUICK ACTION BAR (Persistent across all tabs on phones/tablets) -->
     <div class="mobile-quick-bar" aria-label="Thao tác nhanh di động">
       <button type="button" class="btn btn-gold btn-xs" id="btn-mobile-mine">⛏ Mine</button>
+      <button type="button" class="btn btn-dark btn-xs" id="btn-mobile-dungeon">🏰 Dungeon</button>
       <button type="button" class="btn btn-emerald btn-xs" id="btn-mobile-farm">⚔ Farm Mob</button>
       <button type="button" class="btn btn-crimson btn-xs" id="btn-mobile-collect">📦 Gom đồ</button>
       <button type="button" class="btn btn-dark btn-xs" id="btn-mobile-connect-all">▶ Bật tất cả</button>
@@ -5022,6 +5069,71 @@
   </div>
 
   <!-- =====================================================================
+       MODAL 7B: DUNGEON (MAP NOEL • 10 STAGES + PARKOUR + BOSS)
+       ===================================================================== -->
+  <div class="modal-backdrop" id="modal-dungeon">
+    <div class="modal farm-modal" style="max-width:680px;">
+      <div class="modal-head">
+        <h3>🏰 Dungeon</h3>
+        <button type="button" class="modal-close" data-close-modal="modal-dungeon" aria-label="Đóng">✕</button>
+      </div>
+      <div class="modal-body" style="display:flex; flex-direction:column; gap:12px;">
+        <div class="form-section-title" style="margin:0;">Chọn bản đồ Dungeon</div>
+        <button type="button" class="dungeon-map-card" id="btn-dungeon-map-noel" data-dungeon-map="noel">
+          <div style="display:flex; flex-direction:column; gap:3px;">
+            <div style="font-size:15px; font-weight:700; color:#bae6fd;">❄ Map Noel</div>
+            <div style="font-size:11.5px; color:var(--cream-muted);">Tự warp Map 1 • Quét /dungeon 9×4 • Vượt 10 ải &amp; Parkour Boss</div>
+          </div>
+          <span class="chip on" id="dungeon-map-noel-badge">Chọn Map</span>
+        </button>
+
+        <div id="dungeon-noel-panel" style="display:none; flex-direction:column; gap:12px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+            <div class="form-section-title" style="margin:0;">Chọn tài khoản chạy Dungeon</div>
+            <button type="button" class="btn btn-xs" id="btn-dungeon-acc-all">Chọn tất cả online</button>
+          </div>
+          <div style="font-size:11.5px; color:var(--cream-muted); margin-top:-6px;" id="dungeon-acc-hint">Áp dụng cho tài khoản đang online</div>
+          <div class="farm-acc-list" id="dungeon-acc-list" style="max-height:130px;"></div>
+
+          <div class="form-grid-2" style="align-items:center;">
+            <div class="toggle-box" style="margin:0;">
+              <label class="check-row" for="dungeon-chase">
+                <input id="dungeon-chase" type="checkbox" checked />
+                Tự di chuyển theo quái trong Dungeon
+              </label>
+            </div>
+            <div class="field" id="dungeon-chase-range-wrap" style="margin:0;">
+              <label for="dungeon-chase-range">Tầm đuổi Dungeon</label>
+              <input id="dungeon-chase-range" class="input input-mono" type="text" inputmode="decimal" value="28" />
+            </div>
+          </div>
+          <div style="font-size:11.5px; color:var(--cream-muted); margin-top:-4px;">
+            Chiến đấu dùng Kill Aura đánh nhiều quái &amp; Auto Skill kiếm theo cài đặt Farm Mob, tự quay về điểm gốc ải sau khi đuổi quái.
+          </div>
+
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+            <div class="form-section-title" style="margin:0;">Bảng chọn độ khó /dungeon</div>
+            <button type="button" class="btn btn-gold btn-xs" id="btn-dungeon-scan">🔍 Warp Map 1 &amp; Quét /dungeon</button>
+          </div>
+          <div id="dungeon-scan-status" style="font-size:12px; color:var(--cream-muted);">
+            Bấm nút quét để bot tự warp về Map 1, mở /dungeon và hiển thị bảng 9×4 chọn độ khó.
+          </div>
+          <div class="dungeon-gui-grid" id="dungeon-gui-grid" style="display:none;"></div>
+          <div class="toggle-box" id="dungeon-picked-info" style="display:none; font-size:12px; color:#bae6fd; border-color:rgba(56,189,248,0.45);"></div>
+
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <button type="button" class="btn btn-crimson btn-sm" id="btn-dungeon-toggle" data-running="0">❄ Bắt đầu Dungeon Noel</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-dungeon">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =====================================================================
        MODAL 8: ADMIN WEB USERS, LICENSE KEYS & DISCORD OAUTH2 SETTINGS
        ===================================================================== -->
   <div class="modal-backdrop" id="modal-admin-users">
@@ -5646,6 +5758,7 @@
         nuker: "💥 Nuker",
         mob_farming: "⚔ Farm Mob",
         boss_farming: "👹 Farm Boss",
+        dungeon: "🏰 Dungeon",
         afk: "Đang AFK",
         standing: "🧍 Đứng im",
         collecting: "Đang gom đồ",
@@ -5846,6 +5959,7 @@
         st.login_started ? 1 : 0, st.warp_selected ? 1 : 0, st.waiting_for_warp_menu ? 1 : 0,
         st.autoclick_active ? 1 : 0, st.anti_afk_running ? 1 : 0,
         st.auto_prestige ? 1 : 0, st.farm_mode ? 1 : 0, st.killaura_active ? 1 : 0, st.farm_weapon || "", st.boss_farm_map || "",
+        st.dungeon_map || "", st.dungeon_stage || 0, st.dungeon_stage_text || "",
         st.nuker_mode ? 1 : 0, st.nuker_active ? 1 : 0, st.nuker_mined_count || 0,
         isFeatureAllowed("nuker") ? 1 : 0,
         st.mine_tool || "", st.afk_points || 0, st.last_error || "",
@@ -6016,6 +6130,7 @@
             <span class="chip ${st.warp_selected ? "on" : st.waiting_for_warp_menu ? "warn" : ""}">WARP</span>
             <span class="chip ${st.autoclick_active ? "on" : ""}">AUTOCLICK</span>
             <span class="chip ${st.anti_afk_running ? "on" : ""}">ANTI-AFK</span>
+            ${st.phase === "dungeon" || st.dungeon_map ? `<span class="chip on">❄ ${esc(st.dungeon_stage_text || (st.dungeon_stage ? "Ải " + st.dungeon_stage + "/10" : "Dungeon Noel"))}</span>` : ""}
             ${st.phase === "afk" || (st.afk_points || 0) > 0 ? (() => {
               const rem = st.afk_next_point_secs;
               const remStr = rem != null ? ` • +1 sau ${String(Math.floor(rem / 60)).padStart(2, "0")}:${String(rem % 60).padStart(2, "0")}` : "";
@@ -6559,6 +6674,9 @@
       }
       if ($("modal-mine")?.classList.contains("open")) {
         renderMineAccountsList();
+      }
+      if ($("modal-dungeon")?.classList.contains("open")) {
+        renderDungeonAccountsList();
       }
       if (includeSettings) renderSettingsTab();
     }
@@ -9407,6 +9525,164 @@
     }
 
     // =========================================================================
+    // DUNGEON (MAP NOEL) MODAL LOGIC
+    // =========================================================================
+    let dungeonSelectedMap = null;
+    let dungeonSelectedAccIds = new Set();
+    let dungeonGuiData = null;
+    let dungeonDifficultySlot = null;
+    let dungeonDifficultyName = "";
+    let dungeonScanning = false;
+
+    function syncDungeonModalFields() {
+      const chaseChk = $("dungeon-chase");
+      const rangeWrap = $("dungeon-chase-range-wrap");
+      if (chaseChk && rangeWrap) {
+        rangeWrap.style.display = chaseChk.checked ? "flex" : "none";
+      }
+    }
+
+    function selectDungeonMap(mapId) {
+      dungeonSelectedMap = mapId;
+      const noelCard = $("btn-dungeon-map-noel");
+      const noelBadge = $("dungeon-map-noel-badge");
+      const noelPanel = $("dungeon-noel-panel");
+      const isNoel = mapId === "noel";
+      if (noelCard) noelCard.classList.toggle("active", isNoel);
+      if (noelBadge) noelBadge.textContent = isNoel ? "✓ Đang chọn" : "Chọn Map";
+      if (noelPanel) noelPanel.style.display = isNoel ? "flex" : "none";
+      if (isNoel) {
+        renderDungeonAccountsList();
+        renderDungeonGuiGrid();
+      }
+    }
+
+    function renderDungeonAccountsList() {
+      const box = $("dungeon-acc-list");
+      if (!box || !appState) return;
+      const list = (appState.statuses || []).filter((s) => s.connected);
+      const toggleBtn = $("btn-dungeon-toggle");
+      if (list.length === 0) {
+        box.innerHTML = `<div style="grid-column:1/-1; padding:10px; text-align:center; color:var(--cream-muted); font-size:12px;">Chưa có tài khoản online.</div>`;
+        setToggleBtnState(
+          toggleBtn,
+          false,
+          "❄ Bắt đầu Dungeon Noel",
+          "⏹ Đang chạy Dungeon • Bấm để dừng"
+        );
+        return;
+      }
+      const validIds = new Set(list.map((s) => s.id));
+      for (const id of [...dungeonSelectedAccIds]) {
+        if (!validIds.has(id)) dungeonSelectedAccIds.delete(id);
+      }
+      box.innerHTML = list.map((st) => {
+        const picked = dungeonSelectedAccIds.has(st.id);
+        const stageTag = st.dungeon_stage_text
+          ? ` • ${st.dungeon_stage_text}`
+          : st.dungeon_stage
+          ? ` • ❄ Ải ${st.dungeon_stage}/10`
+          : "";
+        return `
+          <div class="farm-acc-row ${picked || st.dungeon_map ? "active" : ""}" data-dungeon-acc-pick="${esc(st.id)}" style="cursor:pointer;">
+            <div style="min-width:0;">
+              <div style="font-size:12px; color:var(--cream); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">🟢 ${esc(st.username)}</div>
+              <div style="font-size:10px; color:var(--gold-light); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(phaseLabel(st.phase))}${esc(stageTag)}</div>
+            </div>
+            <input type="checkbox" ${picked ? "checked" : ""} style="pointer-events:none; accent-color:var(--crimson);" />
+          </div>
+        `;
+      }).join("");
+
+      const hint = $("dungeon-acc-hint");
+      if (hint) {
+        hint.textContent = dungeonSelectedAccIds.size > 0
+          ? `Đã chọn ${dungeonSelectedAccIds.size} tài khoản để chạy Dungeon Noel`
+          : `Chưa tick riêng — sẽ áp dụng cho tất cả ${list.length} tài khoản online`;
+      }
+      const targetList = dungeonSelectedAccIds.size > 0
+        ? list.filter((s) => dungeonSelectedAccIds.has(s.id))
+        : list;
+      const isDungeonRunning = targetList.some((s) => s.phase === "dungeon" || Boolean(s.dungeon_map));
+      setToggleBtnState(
+        toggleBtn,
+        isDungeonRunning,
+        "❄ Bắt đầu Dungeon Noel",
+        "⏹ Đang chạy Dungeon • Bấm để dừng"
+      );
+    }
+
+    function renderDungeonGuiGrid() {
+      const grid = $("dungeon-gui-grid");
+      const statusEl = $("dungeon-scan-status");
+      const pickedEl = $("dungeon-picked-info");
+      if (!grid) return;
+      if (!dungeonGuiData || !Array.isArray(dungeonGuiData.slots)) {
+        grid.style.display = "none";
+        grid.innerHTML = "";
+        if (pickedEl) pickedEl.style.display = "none";
+        return;
+      }
+      const slots = dungeonGuiData.slots;
+      if (statusEl) {
+        statusEl.innerHTML = `Đã quét bảng <strong style="color:var(--gold-light);">${renderMcFormattedText(dungeonGuiData.title || "Dungeon")}</strong> từ <strong>${esc(dungeonGuiData.username)}</strong> — bấm chọn ô độ khó bên dưới:`;
+      }
+      grid.style.display = "grid";
+      grid.innerHTML = slots.map((item, idx) => {
+        const slotNum = idx + 1;
+        if (!item) {
+          return `<div class="mc-slot" title="Ô #${slotNum} trống"><span class="mc-slot-num">${slotNum}</span></div>`;
+        }
+        const pane = isDecorativeGlassPane(item);
+        const vis = getMcItemVisual(item.item_id);
+        const titleText = stripMcColors(item.custom_name || (vis.mcMeta ? vis.mcMeta.name : prettyItemName(item.item_id)));
+        const shortLabel = prettyItemName(item.item_id).slice(0, 10);
+        const iconHtml = `<img class="mc-icon" src="${esc(vis.primary)}" data-fb="${esc(vis.fallback)}" data-label="${esc(shortLabel)}" alt="${esc(titleText)}" loading="lazy" onerror="handleMcImgErr(this)" />`;
+        const countHtml = item.count > 1 ? `<span class="mc-slot-count">${item.count}</span>` : "";
+        const isPicked = dungeonDifficultySlot === idx;
+        if (pane) {
+          return `<div class="mc-slot is-pane" title="Ô #${slotNum}">${iconHtml}<span class="mc-slot-num">${slotNum}</span></div>`;
+        }
+        return `
+          <button type="button" class="mc-slot has-item ${isPicked ? "dungeon-slot-picked" : ""}" data-dungeon-slot="${idx}">
+            ${iconHtml}
+            ${countHtml}
+            <span class="mc-slot-num">${slotNum}</span>
+          </button>
+        `;
+      }).join("");
+
+      if (pickedEl) {
+        if (dungeonDifficultySlot != null) {
+          pickedEl.style.display = "block";
+          pickedEl.innerHTML = `✓ Đã chọn độ khó: <strong style="color:var(--gold-light);">${esc(dungeonDifficultyName || ("Ô #" + (dungeonDifficultySlot + 1)))}</strong> • Ô #${dungeonDifficultySlot + 1} • Tự động bấm ô #23 để vào Dungeon Noel`;
+        } else {
+          pickedEl.style.display = "none";
+        }
+      }
+    }
+
+    function openDungeonModal() {
+      const f = (appState && appState.settings && appState.settings.farm) || {};
+      if ($("dungeon-chase")) $("dungeon-chase").checked = f.dungeon_auto_chase !== false;
+      if ($("dungeon-chase-range")) $("dungeon-chase-range").value = f.dungeon_chase_range ?? 28;
+      syncDungeonModalFields();
+      const online = (appState?.statuses || []).filter((s) => s.connected);
+      if (dungeonSelectedAccIds.size === 0 && selectedIds.size > 0) {
+        online.filter((s) => selectedIds.has(s.id)).forEach((s) => dungeonSelectedAccIds.add(s.id));
+      }
+      if (dungeonSelectedMap) {
+        selectDungeonMap(dungeonSelectedMap);
+      } else {
+        const runningNoel = online.some((s) => s.phase === "dungeon" || s.dungeon_map === "noel");
+        if (runningNoel) selectDungeonMap("noel");
+      }
+      renderDungeonAccountsList();
+      renderDungeonGuiGrid();
+      openModal("modal-dungeon");
+    }
+
+    // =========================================================================
     // FARM MODE (KILL AURA) MODAL LOGIC
     // =========================================================================
     function syncFarmModalFields() {
@@ -10283,6 +10559,7 @@
     $("btn-stop-all").addEventListener("click", stopAll);
     $("btn-mobile-stop-all").addEventListener("click", stopAll);
     $("btn-mobile-mine").addEventListener("click", openMineModal);
+    $("btn-mobile-dungeon").addEventListener("click", openDungeonModal);
     $("btn-mobile-farm").addEventListener("click", openFarmModal);
     $("btn-mobile-collect").addEventListener("click", openCollectModal);
 
@@ -10700,6 +10977,134 @@
     });
 
     $("btn-open-mine").addEventListener("click", openMineModal);
+    $("btn-open-dungeon").addEventListener("click", openDungeonModal);
+    $("btn-dungeon-map-noel").addEventListener("click", () => selectDungeonMap("noel"));
+    $("dungeon-chase").addEventListener("change", syncDungeonModalFields);
+    $("btn-dungeon-acc-all").addEventListener("click", () => {
+      const online = (appState?.statuses || []).filter((s) => s.connected);
+      if (dungeonSelectedAccIds.size === online.length) dungeonSelectedAccIds.clear();
+      else dungeonSelectedAccIds = new Set(online.map((s) => s.id));
+      renderDungeonAccountsList();
+    });
+    $("dungeon-acc-list").addEventListener("click", (e) => {
+      const row = e.target.closest("[data-dungeon-acc-pick]");
+      if (!row) return;
+      const id = row.getAttribute("data-dungeon-acc-pick");
+      if (dungeonSelectedAccIds.has(id)) dungeonSelectedAccIds.delete(id);
+      else dungeonSelectedAccIds.add(id);
+      renderDungeonAccountsList();
+    });
+    $("dungeon-gui-grid").addEventListener("mousemove", (e) => {
+      const btn = e.target.closest("[data-dungeon-slot]");
+      if (!btn || !dungeonGuiData) return hideFloatingMcTooltip();
+      const idx = parseInt(btn.getAttribute("data-dungeon-slot"), 10);
+      const item = dungeonGuiData.slots[idx];
+      if (!item) return hideFloatingMcTooltip();
+      showFloatingMcTooltip(item, idx, e.clientX, e.clientY, `Ô #${idx + 1} • Bấm để chọn độ khó này`);
+    });
+    $("dungeon-gui-grid").addEventListener("mouseleave", hideFloatingMcTooltip);
+    $("dungeon-gui-grid").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-dungeon-slot]");
+      if (!btn || !dungeonGuiData) return;
+      const idx = parseInt(btn.getAttribute("data-dungeon-slot"), 10);
+      const item = dungeonGuiData.slots[idx];
+      if (!item || isDecorativeGlassPane(item)) return;
+      const vis = getMcItemVisual(item.item_id);
+      dungeonDifficultySlot = idx;
+      dungeonDifficultyName = stripMcColors(item.custom_name || (vis.mcMeta ? vis.mcMeta.name : prettyItemName(item.item_id)));
+      renderDungeonGuiGrid();
+      toast(`Đã chọn độ khó: ${dungeonDifficultyName} • Ô #${idx + 1}`, "ok");
+    });
+    $("btn-dungeon-scan").addEventListener("click", async () => {
+      if (dungeonScanning) return;
+      const online = (appState?.statuses || []).filter((s) => s.connected);
+      if (online.length === 0) {
+        toast("Chưa có tài khoản online để warp Map 1 và quét /dungeon!", "err");
+        return;
+      }
+      const pickedOnline = online.filter((s) => dungeonSelectedAccIds.has(s.id));
+      const scannerAcc = pickedOnline[0] || online[0];
+      const scanBtn = $("btn-dungeon-scan");
+      const statusEl = $("dungeon-scan-status");
+      dungeonScanning = true;
+      scanBtn.disabled = true;
+      scanBtn.textContent = "⏳ Đang warp Map 1 & quét /dungeon...";
+      if (statusEl) {
+        statusEl.textContent = `Đang đưa ${scannerAcc.username} về Map 1 và mở bảng /dungeon...`;
+      }
+      try {
+        const res = await apiPost("/api/dungeon/scan", {
+          account_id: scannerAcc.id,
+          map_id: dungeonSelectedMap || "noel",
+        });
+        dungeonGuiData = res.gui;
+        dungeonDifficultySlot = null;
+        dungeonDifficultyName = "";
+        renderDungeonGuiGrid();
+        toast(`Đã quét bảng /dungeon từ ${res.gui.username} — hãy bấm chọn độ khó!`, "ok");
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Lỗi quét /dungeon: ${err.message}`;
+        toast(err.message, "err");
+      } finally {
+        dungeonScanning = false;
+        scanBtn.disabled = false;
+        scanBtn.textContent = "🔍 Warp Map 1 & Quét /dungeon";
+      }
+    });
+    $("btn-dungeon-toggle").addEventListener("click", async () => {
+      const btn = $("btn-dungeon-toggle");
+      const ids = [...dungeonSelectedAccIds];
+      if (btn.dataset.running === "1") {
+        try {
+          const res = await apiPost("/api/dungeon/stop", { ids });
+          setToggleBtnState(btn, false, "❄ Bắt đầu Dungeon Noel", "⏹ Đang chạy Dungeon • Bấm để dừng");
+          toast(res.count > 0 ? `Đã dừng Dungeon cho ${res.count} tài khoản.` : "Chưa có tài khoản nào đang chạy Dungeon.", "info");
+        } catch (err) { toast(err.message, "err"); }
+        return;
+      }
+      if (dungeonDifficultySlot == null) {
+        toast("Hãy bấm Quét /dungeon rồi chọn 1 ô độ khó trước khi bắt đầu!", "err");
+        return;
+      }
+      const f = (appState && appState.settings && appState.settings.farm) || {};
+      const parseVal = (raw, def) => {
+        const v = parseFloat(String(raw).trim().replace(",", "."));
+        return Number.isFinite(v) ? v : def;
+      };
+      try {
+        await apiPost("/api/farm/settings", {
+          attack_range: f.attack_range ?? 4.2,
+          attacks_per_sec: f.attacks_per_sec ?? 3.0,
+          use_attack_cooldown: f.use_attack_cooldown !== false,
+          auto_equip_weapon: f.auto_equip_weapon !== false,
+          look_at_target: f.look_at_target !== false,
+          target_mode: f.target_mode || "all_mobs",
+          target_filter: f.target_filter || "",
+          attack_players: Boolean(f.attack_players),
+          ignore_own_accounts: f.ignore_own_accounts !== false,
+          max_targets_per_tick: f.max_targets_per_tick ?? 1,
+          priority: f.priority || "nearest",
+          auto_chase: Boolean(f.auto_chase),
+          chase_range: f.chase_range ?? 12,
+          boss_auto_chase: f.boss_auto_chase !== false,
+          boss_chase_range: f.boss_chase_range ?? 36,
+          dungeon_auto_chase: $("dungeon-chase") ? $("dungeon-chase").checked : true,
+          dungeon_chase_range: parseVal($("dungeon-chase-range") ? $("dungeon-chase-range").value : 28, 28),
+          auto_skill: Boolean(f.auto_skill),
+          skill_cooldown_secs: f.skill_cooldown_secs ?? 12,
+          skill_range: f.skill_range ?? 12,
+        });
+        const res = await apiPost("/api/dungeon/start", {
+          ids,
+          map_id: dungeonSelectedMap || "noel",
+          difficulty_slot: dungeonDifficultySlot,
+          difficulty_name: dungeonDifficultyName,
+          confirm_slot: 23,
+        });
+        setToggleBtnState(btn, true, "❄ Bắt đầu Dungeon Noel", "⏹ Đang chạy Dungeon • Bấm để dừng");
+        toast(`Đã bắt đầu Dungeon Map Noel cho ${res.count} tài khoản!`, "ok");
+      } catch (err) { toast(err.message, "err"); }
+    });
     $("mine-nuker-filter-mode").addEventListener("change", syncMineModalFields);
     $("btn-mine-nuker-all-on").addEventListener("click", async () => {
       try {
@@ -10818,6 +11223,8 @@
           chase_range: parseNum("farm-chase-range", 12),
           boss_auto_chase: $("farm-boss-chase") ? $("farm-boss-chase").checked : true,
           boss_chase_range: parseNum("farm-boss-chase-range", 36),
+          dungeon_auto_chase: $("dungeon-chase") ? $("dungeon-chase").checked : (appState?.settings?.farm?.dungeon_auto_chase !== false),
+          dungeon_chase_range: $("dungeon-chase-range") ? parseNum("dungeon-chase-range", appState?.settings?.farm?.dungeon_chase_range ?? 28) : (appState?.settings?.farm?.dungeon_chase_range ?? 28),
           auto_skill: $("farm-auto-skill").checked,
           skill_cooldown_secs: parseNum("farm-skill-cd", 12),
           skill_range: parseNum("farm-skill-range", 12),
@@ -10849,6 +11256,8 @@
         chase_range: parseNum("farm-chase-range", 12),
         boss_auto_chase: $("farm-boss-chase") ? $("farm-boss-chase").checked : true,
         boss_chase_range: parseNum("farm-boss-chase-range", 36),
+        dungeon_auto_chase: $("dungeon-chase") ? $("dungeon-chase").checked : (appState?.settings?.farm?.dungeon_auto_chase !== false),
+        dungeon_chase_range: $("dungeon-chase-range") ? parseNum("dungeon-chase-range", appState?.settings?.farm?.dungeon_chase_range ?? 28) : (appState?.settings?.farm?.dungeon_chase_range ?? 28),
         auto_skill: $("farm-auto-skill").checked,
         skill_cooldown_secs: parseNum("farm-skill-cd", 12),
         skill_range: parseNum("farm-skill-range", 12),
