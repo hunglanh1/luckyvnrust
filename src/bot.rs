@@ -1028,18 +1028,50 @@ struct BossFarmRoute {
     warp_map_id: &'static str,
     default_warp_slot: usize,
     portal_coord: Coord,
+    required_helmet: Option<&'static str>,
+    pre_climb_coord: Option<Coord>,
+    climb_target_coord: Option<Coord>,
     boss_anchor: Coord,
+    underwater: bool,
 }
 
 fn boss_farm_route_for_map(map_id: &str) -> Option<BossFarmRoute> {
     match map_id.trim().to_lowercase().as_str() {
+        "map6" | "6" => Some(BossFarmRoute {
+            boss_map_id: "map6",
+            boss_map_label: "Boss Map 6 – Ocean",
+            warp_map_id: "map7",
+            default_warp_slot: 16,
+            portal_coord: Coord::new(-3.0, 65.0, 0.5),
+            required_helmet: Some("Scuba Helmet"),
+            pre_climb_coord: None,
+            climb_target_coord: None,
+            boss_anchor: Coord::new(253.48, 96.0, 2.45),
+            underwater: true,
+        }),
+        "map7" | "7" => Some(BossFarmRoute {
+            boss_map_id: "map7",
+            boss_map_label: "Boss Map 7 – Acid",
+            warp_map_id: "map8",
+            default_warp_slot: 19,
+            portal_coord: Coord::new(0.4, 64.0, -6.0),
+            required_helmet: Some("Hazmat Helmet"),
+            pre_climb_coord: Some(Coord::new(233.43, 122.0, -112.5)),
+            climb_target_coord: Some(Coord::new(238.0, 126.0, -112.5)),
+            boss_anchor: Coord::new(158.43, 130.0, 91.52),
+            underwater: false,
+        }),
         "map8" | "8" => Some(BossFarmRoute {
             boss_map_id: "map8",
             boss_map_label: "Boss Map 8 – Steampunk",
             warp_map_id: "map9",
             default_warp_slot: 20,
             portal_coord: Coord::new(0.5, 63.0, 8.0),
+            required_helmet: None,
+            pre_climb_coord: None,
+            climb_target_coord: None,
             boss_anchor: Coord::new(-135.49, 186.0, 262.42),
+            underwater: false,
         }),
         "map9" | "9" => Some(BossFarmRoute {
             boss_map_id: "map9",
@@ -1047,7 +1079,11 @@ fn boss_farm_route_for_map(map_id: &str) -> Option<BossFarmRoute> {
             warp_map_id: "map10",
             default_warp_slot: 21,
             portal_coord: Coord::new(6.0, 64.0, 1.0),
+            required_helmet: None,
+            pre_climb_coord: None,
+            climb_target_coord: None,
             boss_anchor: Coord::new(-111.56, 124.0, -74.3),
+            underwater: false,
         }),
         "map10" | "10" => Some(BossFarmRoute {
             boss_map_id: "map10",
@@ -1055,7 +1091,11 @@ fn boss_farm_route_for_map(map_id: &str) -> Option<BossFarmRoute> {
             warp_map_id: "map11",
             default_warp_slot: 22,
             portal_coord: Coord::new(1955.0, 14.0, 693.0),
+            required_helmet: None,
+            pre_climb_coord: None,
+            climb_target_coord: None,
             boss_anchor: Coord::new(-224.55, 199.0, -177.3),
+            underwater: false,
         }),
         _ => None,
     }
@@ -3571,7 +3611,7 @@ impl BotManager {
         req: BossFarmStartReq,
     ) -> Result<usize, String> {
         let Some(route) = boss_farm_route_for_map(&req.map_id) else {
-            return Err("Chỉ hỗ trợ Farm Boss cho Map 8, Map 9 hoặc Map 10.".to_string());
+            return Err("Chỉ hỗ trợ Farm Boss cho Map 6, Map 7, Map 8, Map 9 hoặc Map 10.".to_string());
         };
 
         let target_ids: Vec<String> = if req.ids.is_empty() {
@@ -4929,16 +4969,6 @@ impl BotManager {
             format!("Đã vứt {} tại {} ô #{}.", if req.single { "1 cái" } else { "1 ô" }, src.to_uppercase(), req.slot),
         );
         self.get_account_inventory(&req.id)
-    }
-
-    pub fn get_afk_entrance(&self) -> Coord {
-        let store = self.store.lock();
-        store
-            .maps
-            .iter()
-            .find(|m| m.mode == "afk")
-            .and_then(|m| m.entrance_position)
-            .unwrap_or_else(|| Coord::new(0.6, 200.0, 17.0))
     }
 
     pub fn start_collect(self: &Arc<Self>, req: CollectRequest) -> Result<usize, String> {
@@ -9264,6 +9294,96 @@ async fn nhan_qua_daily(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn warp_to_afk_via_command(
+    bot: &Client,
+    manager: &Arc<BotManager>,
+    runner: &Arc<AccountRunner>,
+    session_id: u64,
+    target_in_afk: Coord,
+    acc_id: &str,
+    username: &str,
+    context_label: &str,
+    check_task_cancel: bool,
+) -> bool {
+    let target_vec = target_in_afk.to_vec3();
+    if bot.position().distance_to(target_vec) < 300.0 {
+        return true;
+    }
+
+    stop_pathfinding_clean(bot).await;
+    bot.walk(WalkDirection::None);
+    disable_sprint(bot);
+
+    if bot
+        .get_component::<Inventory>()
+        .is_some_and(|inv| inv.id != 0 || inv.container_menu.is_some())
+    {
+        bot.get_inventory().close();
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    for attempt in 1..=3u8 {
+        if !runner.is_session_valid(bot, session_id)
+            || (check_task_cancel && runner.is_task_cancelled())
+            || is_at_hub(bot.position())
+        {
+            return false;
+        }
+        if bot.position().distance_to(target_vec) < 300.0 {
+            return true;
+        }
+
+        manager.log_acc(
+            acc_id,
+            username,
+            "system",
+            format!("🌀 {context_label}: gửi lệnh /warp afk để vào khu AFK (lần {attempt}/3)..."),
+        );
+        bot.chat("/warp afk");
+
+        let deadline = Instant::now() + Duration::from_millis(5500);
+        while Instant::now() < deadline {
+            sleep(Duration::from_millis(100)).await;
+            if !runner.is_session_valid(bot, session_id)
+                || (check_task_cancel && runner.is_task_cancelled())
+            {
+                return false;
+            }
+            if bot.position().distance_to(target_vec) < 300.0 {
+                let chunk_deadline = Instant::now() + Duration::from_millis(1200);
+                while Instant::now() < chunk_deadline {
+                    let cp = bot.position();
+                    let cbp = BlockPos::new(
+                        cp.x.floor() as i32,
+                        cp.y.floor() as i32,
+                        cp.z.floor() as i32,
+                    );
+                    if is_chunk_loaded_at(bot, cbp) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(80)).await;
+                }
+                sleep(Duration::from_millis(220)).await;
+                let p = bot.position();
+                manager.log_acc(
+                    acc_id,
+                    username,
+                    "success",
+                    format!(
+                        "✅ {context_label}: đã vào khu AFK bằng /warp afk ({:.2}, {:.2}, {:.2})!",
+                        p.x, p.y, p.z
+                    ),
+                );
+                return true;
+            }
+        }
+        sleep(Duration::from_millis(900)).await;
+    }
+
+    false
+}
+
 async fn di_vao_khu_afk(
     bot: &Client,
     manager: &Arc<BotManager>,
@@ -9275,7 +9395,7 @@ async fn di_vao_khu_afk(
         return false;
     };
 
-    // Hard guard: NEVER walk or enter AFK portal while still stuck on the main Hub!
+    // Hard guard: NEVER warp to AFK while still stuck on the main Hub!
     if is_at_hub(bot.position()) {
         stop_pathfinding_clean(bot).await;
         manager.log_acc(
@@ -9292,11 +9412,6 @@ async fn di_vao_khu_afk(
     runner.set_phase("navigating");
     manager.emit_state();
 
-    let entrance = map_cfg
-        .entrance_position
-        .unwrap_or(Coord::new(0.6, 200.0, 17.0));
-    let entrance_vec = entrance.to_vec3();
-
     let afk_spot = map_cfg.mine_position;
     let afk_vec = afk_spot.to_vec3();
 
@@ -9307,66 +9422,24 @@ async fn di_vao_khu_afk(
             &acc.id,
             &acc.username,
             "system",
-            "Bot đã ở trong khu AFK — bỏ qua bước đi qua cổng.",
+            "Bot đã ở trong khu AFK — bỏ qua lệnh /warp afk.",
         );
     } else {
-        let mut entered_afk = false;
-        for portal_try in 1..=2u8 {
-            if !runner.is_session_valid(bot, session_id) {
-                return false;
-            }
-            if is_at_hub(bot.position()) {
-                return false;
-            }
-            if bot.position().distance_to(afk_vec) < 300.0 {
-                entered_afk = true;
-                break;
-            }
-            // If bot is currently on another map (or drifted far away on Map 1), return to Map 1 Sảnh
-            // via /spawn FIRST so it starts right next to the AFK portal (0.6, 200, 17.0)!
-            if bot.position().distance_to(entrance_vec) > 55.0 {
-                let _ = return_to_sanh_via_spawn(
-                    bot,
-                    manager,
-                    runner,
-                    session_id,
-                    &acc.id,
-                    &acc.username,
-                    "Sảnh để vào cổng khu AFK",
-                )
-                .await;
-                if !runner.is_session_valid(bot, session_id) || is_at_hub(bot.position()) {
-                    return false;
-                }
-            }
-
-            let portal_label = format!("cổng khu AFK (lượt {portal_try}/2)");
-            let _ = walk_into_portal_and_wait_teleport(
-                bot,
-                manager,
-                runner,
-                session_id,
-                entrance,
-                afk_spot,
-                &portal_label,
-                &acc.id,
-                &acc.username,
-                false,
-            )
-            .await;
-            if !runner.is_session_valid(bot, session_id) {
-                return false;
-            }
-
-            // STRICT verification: ONLY confirm AFK entry when actually within 300m of afk_vec!
-            // (NEVER accept a random non-AFK teleport or walk 7,000m across Map 1!)
-            if bot.position().distance_to(afk_vec) < 300.0 {
-                entered_afk = true;
-                break;
-            }
-            sleep(Duration::from_millis(900)).await;
+        let entered_afk = warp_to_afk_via_command(
+            bot,
+            manager,
+            runner,
+            session_id,
+            afk_spot,
+            &acc.id,
+            &acc.username,
+            "Khu AFK",
+            false,
+        )
+        .await;
+        if !runner.is_session_valid(bot, session_id) {
+            return false;
         }
-
         if !entered_afk {
             stop_pathfinding_clean(bot).await;
             disable_sprint(bot);
@@ -9376,17 +9449,12 @@ async fn di_vao_khu_afk(
                 &acc.username,
                 "warn",
                 format!(
-                    "⚠️ Chưa vào được khu AFK (đang ở {:.1}, {:.0}, {:.1}) — tuyệt đối không đi bộ linh tinh ở Map 1, sẽ tự thử lại!",
+                    "⚠️ Chưa vào được khu AFK bằng /warp afk (đang ở {:.1}, {:.0}, {:.1}) — sẽ tự thử lại!",
                     p.x, p.y, p.z
                 ),
             );
             runner.set_phase("online");
             manager.emit_state();
-            return false;
-        }
-
-        sleep(Duration::from_millis(900)).await;
-        if !runner.is_session_valid(bot, session_id) {
             return false;
         }
     }
@@ -9720,8 +9788,7 @@ async fn gom_do_account(
 
     let collect_vec = req.position.to_vec3();
 
-    // Step 1: Ensure bot is in the AFK area (if on another map, return to Map 1 Sảnh via /spawn
-    // or /warps Map 1 first, then walk cleanly through the AFK portal!)
+    // Step 1: Ensure bot is in the AFK area using `/warp afk` directly once inside BoxMining!
     let already_in_afk = bot.position().distance_to(collect_vec) < 300.0;
 
     if !already_in_afk {
@@ -9743,90 +9810,30 @@ async fn gom_do_account(
             }
         }
 
-        let entrance = manager.get_afk_entrance();
-        let entrance_vec = entrance.to_vec3();
-        let mut entered_afk = false;
-
-        for portal_try in 1..=2u8 {
-            if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
-                finish("online");
-                return;
-            }
-            if bot.position().distance_to(collect_vec) < 300.0 {
-                entered_afk = true;
-                break;
-            }
-
-            // If bot is currently on another map (Map 2–12) or far from the Map 1 AFK portal,
-            // return to Map 1 Sảnh via /spawn first, falling back to /warps -> Map 1 if needed!
-            if bot.position().distance_to(entrance_vec) > 55.0 {
-                let back_via_spawn = return_to_sanh_via_spawn(
-                    &bot,
-                    &manager,
-                    &runner,
-                    session_id,
-                    &acc.id,
-                    &acc.username,
-                    "Gom đồ (về Map 1)",
-                )
-                .await;
-                if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
-                    finish("online");
-                    return;
-                }
-                if !back_via_spawn || bot.position().distance_to(entrance_vec) > 55.0 {
-                    let in_map1 =
-                        ensure_in_map1_area(&bot, &manager, &runner, session_id, entrance).await;
-                    if !in_map1
-                        || !runner.is_session_valid(&bot, session_id)
-                        || runner.is_task_cancelled()
-                    {
-                        continue;
-                    }
-                }
-            }
-
-            let portal_label = format!("cổng khu AFK cho Gom đồ (lượt {portal_try}/2)");
-            let _ = walk_into_portal_and_wait_teleport(
-                &bot,
-                &manager,
-                &runner,
-                session_id,
-                entrance,
-                req.position,
-                &portal_label,
-                &acc.id,
-                &acc.username,
-                false,
-            )
-            .await;
-            if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
-                finish("online");
-                return;
-            }
-
-            if bot.position().distance_to(collect_vec) < 300.0 {
-                let p = bot.position();
-                manager.log_acc(
-                    &acc.id,
-                    &acc.username,
-                    "success",
-                    format!("Gom đồ: đã vào khu AFK ({:.2}, {:.2}, {:.2})!", p.x, p.y, p.z),
-                );
-                entered_afk = true;
-                break;
-            }
-            sleep(Duration::from_millis(900)).await;
-        }
-
+        let entered_afk = warp_to_afk_via_command(
+            &bot,
+            &manager,
+            &runner,
+            session_id,
+            req.position,
+            &acc.id,
+            &acc.username,
+            "Gom đồ",
+            true,
+        )
+        .await;
         if !entered_afk {
+            if runner.is_task_cancelled() || !runner.is_session_valid(&bot, session_id) {
+                finish("online");
+                return;
+            }
             stop_pathfinding_clean(&bot).await;
             disable_sprint(&bot);
             manager.log_acc(
                 &acc.id,
                 &acc.username,
                 "warn",
-                "🛡️ Gom đồ: chưa vào được khu AFK — hủy vứt đồ và quay lại bãi cũ!",
+                "🛡️ Gom đồ: chưa vào được khu AFK bằng /warp afk — hủy vứt đồ và quay lại bãi cũ!",
             );
             return_bot_after_collect(
                 bot,
@@ -9840,7 +9847,7 @@ async fn gom_do_account(
             return;
         }
 
-        sleep(Duration::from_millis(1200)).await;
+        sleep(Duration::from_millis(600)).await;
         if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
             finish("online");
             return;
@@ -13234,7 +13241,7 @@ fn start_farm_killaura(
 }
 
 // ============================================================================
-// BOSS FARM ENGINE (MAP 8 / MAP 9 / MAP 10)
+// BOSS FARM ENGINE (MAP 6 / MAP 7 / MAP 8 / MAP 9 / MAP 10)
 // ============================================================================
 
 fn spawn_boss_farm_task(
@@ -13708,6 +13715,547 @@ fn is_valid_boss_arena_entity(
     (dx * dx + dz * dz).sqrt() <= 36.0 && dy <= 16.0
 }
 
+fn stack_matches_helmet(stack: &ItemStack, helmet_name: &str) -> bool {
+    if stack.is_empty() {
+        return false;
+    }
+    let needle = normalize_mc_font(&strip_mc_colors(helmet_name))
+        .trim()
+        .to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = needle.split_whitespace().collect();
+
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    if let Some(c) = stack.get_component::<CustomName>() {
+        candidates.push(normalize_mc_font(&strip_mc_colors(&c.name.to_string())).to_lowercase());
+    }
+    if let Some(c) = stack.get_component::<ItemName>() {
+        candidates.push(normalize_mc_font(&strip_mc_colors(&c.name.to_string())).to_lowercase());
+    }
+    candidates.push(
+        normalize_mc_font(&kind_path(stack.kind()).replace('_', " ")).to_lowercase(),
+    );
+
+    candidates.iter().any(|cand| {
+        cand.contains(&needle) || (!words.is_empty() && words.iter().all(|w| cand.contains(w)))
+    })
+}
+
+/// Safely places any item currently on the cursor (`Inventory.carried`) back into a verified
+/// EMPTY player slot inside the player's own inventory (`id == 0`).
+async fn put_carried_back_in_player_inv(
+    bot: &Client,
+    handle: &ContainerHandleRef,
+    preferred_slot: Option<usize>,
+) -> bool {
+    if is_cursor_carried_empty(bot) {
+        return true;
+    }
+    for _ in 0..4 {
+        if !bot.logged_in() {
+            return is_cursor_carried_empty(bot);
+        }
+        let all_slots = handle.slots().unwrap_or_default();
+        let empty_slot = preferred_slot
+            .filter(|&p| (9..45).contains(&p) && all_slots.get(p).is_some_and(|s| s.is_empty()))
+            .or_else(|| {
+                (36..45)
+                    .chain(9..36)
+                    .find(|&idx| all_slots.get(idx).is_some_and(|s| s.is_empty()))
+            });
+        let Some(empty_slot) = empty_slot else {
+            return false;
+        };
+        handle.left_click(empty_slot);
+        sleep(Duration::from_millis(160)).await;
+        let deadline = Instant::now() + Duration::from_millis(650);
+        while Instant::now() < deadline {
+            if is_cursor_carried_empty(bot) {
+                break;
+            }
+            sleep(Duration::from_millis(35)).await;
+        }
+        if is_cursor_carried_empty(bot) {
+            sleep(Duration::from_millis(120)).await;
+            if is_cursor_carried_empty(bot) {
+                return true;
+            }
+        }
+    }
+    is_cursor_carried_empty(bot)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn equip_helmet_by_name(
+    bot: &Client,
+    manager: &Arc<BotManager>,
+    runner: &Arc<AccountRunner>,
+    session_id: u64,
+    helmet_name: &str,
+    acc_id: &str,
+    username: &str,
+) -> bool {
+    if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+        return false;
+    }
+    // Close any open external container first so we interact with the player's own inventory menu
+    if bot
+        .get_component::<Inventory>()
+        .is_some_and(|inv| inv.id != 0)
+    {
+        bot.get_inventory().close();
+        sleep(Duration::from_millis(250)).await;
+    }
+    if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+        return false;
+    }
+
+    let (already_equipped, found_slot) = {
+        let Some(inv) = bot.get_component::<Inventory>() else {
+            return false;
+        };
+        let player = inv.inventory_menu.as_player();
+        if player
+            .armor
+            .first()
+            .is_some_and(|s| stack_matches_helmet(s, helmet_name))
+        {
+            (true, None)
+        } else {
+            let mut slot_opt = None;
+            // Search main inventory (0..27 -> menu 9..=35) then hotbar (27..36 -> menu 36..=44)
+            for (i, st) in player.inventory.iter().take(36).enumerate() {
+                if stack_matches_helmet(st, helmet_name) {
+                    slot_opt = Some(9 + i);
+                    break;
+                }
+            }
+            (false, slot_opt)
+        }
+    };
+
+    if already_equipped {
+        manager.log_acc(
+            acc_id,
+            username,
+            "system",
+            format!("🪖 Đã trang bị sẵn mũ [{helmet_name}]."),
+        );
+        return true;
+    }
+
+    let Some(src_slot) = found_slot else {
+        manager.log_acc(
+            acc_id,
+            username,
+            "warn",
+            format!("⚠️ Không tìm thấy mũ [{helmet_name}] trong túi đồ — tiếp tục di chuyển!"),
+        );
+        return false;
+    };
+
+    let Some(handle) = bot.open_inventory() else {
+        manager.log_acc(
+            acc_id,
+            username,
+            "warn",
+            format!("⚠️ Không mở được túi đồ để trang bị mũ [{helmet_name}]."),
+        );
+        return false;
+    };
+    sleep(Duration::from_millis(120)).await;
+
+    if !is_cursor_carried_empty(bot) {
+        let _ = put_carried_back_in_player_inv(bot, &handle, None).await;
+    }
+
+    handle.left_click(src_slot);
+    sleep(Duration::from_millis(160)).await;
+    let pick_deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < pick_deadline {
+        if !is_cursor_carried_empty(bot) {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    if !is_cursor_carried_empty(bot) {
+        // Player inventory helmet armor slot is menu index 5
+        handle.left_click(5);
+        sleep(Duration::from_millis(240)).await;
+        if !is_cursor_carried_empty(bot) {
+            // Put swapped-out helmet back into the source slot first, or any verified empty slot
+            handle.left_click(src_slot);
+            sleep(Duration::from_millis(220)).await;
+            if !is_cursor_carried_empty(bot) {
+                let _ = put_carried_back_in_player_inv(bot, &handle, Some(src_slot)).await;
+            }
+        }
+    }
+
+    handle.close();
+    sleep(Duration::from_millis(220)).await;
+
+    let equipped_ok = bot.get_component::<Inventory>().is_some_and(|inv| {
+        inv.inventory_menu
+            .as_player()
+            .armor
+            .first()
+            .is_some_and(|s| stack_matches_helmet(s, helmet_name))
+    });
+    if equipped_ok {
+        manager.log_acc(
+            acc_id,
+            username,
+            "success",
+            format!("🪖 Đã tự động trang bị mũ [{helmet_name}] từ túi đồ!"),
+        );
+    } else {
+        manager.log_acc(
+            acc_id,
+            username,
+            "warn",
+            format!("⚠️ Chưa xác nhận trang bị thành công mũ [{helmet_name}]."),
+        );
+    }
+    equipped_ok
+}
+
+fn is_bot_in_water(bot: &Client) -> bool {
+    if bot
+        .get_component::<azalea::entity::Physics>()
+        .is_some_and(|p| p.is_in_water())
+    {
+        return true;
+    }
+    let pos = bot.position();
+    let feet = BlockPos::new(
+        pos.x.floor() as i32,
+        pos.y.floor() as i32,
+        pos.z.floor() as i32,
+    );
+    let head = feet.up(1);
+    let world = bot.world();
+    let guard = world.read();
+    for bp in [feet, head] {
+        if let Some(st) = guard.get_block_state(bp) {
+            let bt = Box::<dyn azalea::block::BlockTrait>::from(st);
+            if bt.id() == "water" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 3D underwater navigator: Azalea's default `basic_move` always jumps in water, so after
+/// approaching over land into the ocean we drive swimming/diving directly without jumping
+/// when above the target Y coordinate.
+async fn navigate_underwater_to_coord(
+    bot: &Client,
+    manager: &Arc<BotManager>,
+    runner: &AccountRunner,
+    session_id: u64,
+    dest: Coord,
+    arrival_radius: f64,
+    label: &str,
+) -> bool {
+    let dest_vec = dest.to_vec3();
+    let start_pos = bot.position();
+    let start_horiz = ((start_pos.x - dest_vec.x).powi(2) + (start_pos.z - dest_vec.z).powi(2)).sqrt();
+    if start_horiz <= arrival_radius && (start_pos.y - dest_vec.y).abs() <= 1.5 {
+        return true;
+    }
+
+    // Phase A: Overland / surface approach to enter the ocean area when still dry and far away
+    if !is_bot_in_water(bot) && start_horiz > 6.0 {
+        let _ = navigate_to_coord_opts(
+            bot,
+            manager,
+            runner,
+            session_id,
+            dest,
+            arrival_radius.max(2.0),
+            label,
+            true,
+        )
+        .await;
+        if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+            return false;
+        }
+        let p = bot.position();
+        let h = ((p.x - dest_vec.x).powi(2) + (p.z - dest_vec.z).powi(2)).sqrt();
+        if h <= arrival_radius && (p.y - dest_vec.y).abs() <= 1.5 {
+            return true;
+        }
+    }
+
+    // Phase B: Direct 3D swim / dive controller
+    stop_pathfinding_clean(bot).await;
+    apply_bot_power_profile(bot, runner, 25, 20, 6);
+
+    let started = Instant::now();
+    let mut last_progress_pos = bot.position();
+    let mut last_progress_at = Instant::now();
+    let mut dry_stuck_since: Option<Instant> = None;
+    let mut reached = false;
+
+    while started.elapsed() < Duration::from_secs(35) {
+        if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+            break;
+        }
+        let pos = bot.position();
+        let horiz = ((pos.x - dest_vec.x).powi(2) + (pos.z - dest_vec.z).powi(2)).sqrt();
+        let dy = dest_vec.y - pos.y;
+        if horiz <= arrival_radius && dy.abs() <= 1.5 {
+            reached = true;
+            break;
+        }
+
+        let in_water = is_bot_in_water(bot);
+        if pos.distance_to(last_progress_pos) > 0.12 {
+            last_progress_pos = pos;
+            last_progress_at = Instant::now();
+            dry_stuck_since = None;
+        }
+
+        let aim_y = dest_vec.y + if dy < -0.5 { 0.0 } else { 1.0 };
+        bot.look_at(Vec3::new(dest_vec.x, aim_y, dest_vec.z));
+        bot.walk(WalkDirection::Forward);
+
+        if in_water {
+            dry_stuck_since = None;
+            if pos.y < dest_vec.y - 0.35 {
+                bot.jump();
+            } else if pos.y <= dest_vec.y + 1.5
+                && last_progress_at.elapsed() >= Duration::from_millis(600)
+            {
+                bot.jump();
+                last_progress_at = Instant::now();
+            }
+            // When pos.y > dest_vec.y + 0.5, intentionally do NOT jump so bot dives smoothly!
+        } else {
+            let stuck_t = *dry_stuck_since.get_or_insert_with(Instant::now);
+            if stuck_t.elapsed() >= Duration::from_millis(1800) {
+                bot.walk(WalkDirection::None);
+                disable_sprint(bot);
+                let _ = navigate_to_coord_opts(
+                    bot,
+                    manager,
+                    runner,
+                    session_id,
+                    dest,
+                    arrival_radius.max(2.0),
+                    label,
+                    true,
+                )
+                .await;
+                stop_pathfinding_clean(bot).await;
+                dry_stuck_since = None;
+                last_progress_pos = bot.position();
+                last_progress_at = Instant::now();
+            } else if last_progress_at.elapsed() >= Duration::from_millis(550) {
+                bot.jump();
+                last_progress_at = Instant::now();
+            }
+        }
+
+        sleep(Duration::from_millis(60)).await;
+    }
+
+    bot.walk(WalkDirection::None);
+    disable_sprint(bot);
+    reached
+}
+
+/// Navigates to `ladder_base` and climbs up to `ladder_top` (supports ladders/vines/scaffolding
+/// which Azalea's default pathfinder lacks).
+#[allow(clippy::too_many_arguments)]
+async fn climb_ladder_to_coord(
+    bot: &Client,
+    manager: &Arc<BotManager>,
+    runner: &AccountRunner,
+    session_id: u64,
+    ladder_base: Coord,
+    ladder_top: Coord,
+    boss_anchor: Coord,
+    acc_id: &str,
+    username: &str,
+    label: &str,
+) -> bool {
+    let anchor_vec = boss_anchor.to_vec3();
+    let top_vec = ladder_top.to_vec3();
+
+    {
+        let p = bot.position();
+        let h_top = ((p.x - top_vec.x).powi(2) + (p.z - top_vec.z).powi(2)).sqrt();
+        if p.distance_to(anchor_vec) < 45.0 || (h_top <= 2.0 && p.y >= top_vec.y - 0.5) {
+            return true;
+        }
+    }
+
+    // Step A: Walk to ladder base
+    let _ = navigate_to_coord(
+        bot,
+        manager,
+        runner,
+        session_id,
+        ladder_base,
+        0.9,
+        "chân thang Boss Map 7",
+    )
+    .await;
+    if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+        return false;
+    }
+
+    // Step B: Scan loaded world for nearest climbable column between ladder_base and ladder_top
+    let ladder_col: Option<(i32, i32)> = {
+        let min_x = ladder_base.x.min(ladder_top.x).floor() as i32 - 2;
+        let max_x = ladder_base.x.max(ladder_top.x).floor() as i32 + 2;
+        let min_y = ladder_base.y.min(ladder_top.y).floor() as i32;
+        let max_y = ladder_base.y.max(ladder_top.y).floor() as i32 + 1;
+        let min_z = ladder_base.z.min(ladder_top.z).floor() as i32 - 2;
+        let max_z = ladder_base.z.max(ladder_top.z).floor() as i32 + 2;
+        let p = bot.position();
+        let world = bot.world();
+        let guard = world.read();
+        let mut best: Option<(i32, i32, f64)> = None;
+        for x in min_x..=max_x {
+            for z in min_z..=max_z {
+                for y in min_y..=max_y {
+                    let bp = BlockPos::new(x, y, z);
+                    if let Some(st) = guard.get_block_state(bp) {
+                        let bid = Box::<dyn azalea::block::BlockTrait>::from(st).id();
+                        if matches!(
+                            bid,
+                            "ladder" | "vine" | "twisting_vines" | "weeping_vines" | "scaffolding"
+                        ) {
+                            let d = ((x as f64 + 0.5 - p.x).powi(2)
+                                + (z as f64 + 0.5 - p.z).powi(2))
+                            .sqrt();
+                            if best.is_none_or(|(_, _, bd)| d < bd) {
+                                best = Some((x, z, d));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(x, z, _)| (x, z))
+    };
+
+    // Step C: Direct ladder climb loop
+    stop_pathfinding_clean(bot).await;
+    apply_bot_power_profile(bot, runner, 30, 20, 6);
+
+    let started = Instant::now();
+    let mut last_pos = bot.position();
+    let mut last_progress_pos = last_pos;
+    let mut last_progress_at = Instant::now();
+    let mut tried_nav_fallback = false;
+    let mut reached = false;
+
+    while started.elapsed() < Duration::from_secs(22) {
+        if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+            break;
+        }
+        let pos = bot.position();
+        let jumped_teleport = pos.distance_to(last_pos) > 15.0;
+        last_pos = pos;
+
+        if jumped_teleport || pos.distance_to(anchor_vec) < 45.0 {
+            bot.walk(WalkDirection::None);
+            disable_sprint(bot);
+            let wait_deadline = Instant::now() + Duration::from_millis(1200);
+            while Instant::now() < wait_deadline {
+                let cp = bot.position();
+                let cbp = BlockPos::new(
+                    cp.x.floor() as i32,
+                    cp.y.floor() as i32,
+                    cp.z.floor() as i32,
+                );
+                if is_chunk_loaded_at(bot, cbp) {
+                    sleep(Duration::from_millis(180)).await;
+                    break;
+                }
+                sleep(Duration::from_millis(80)).await;
+            }
+            manager.log_acc(
+                acc_id,
+                username,
+                "success",
+                format!("👹 Đã vào khu {label} sau khi leo thang!"),
+            );
+            return true;
+        }
+
+        let horiz_to_top = ((pos.x - top_vec.x).powi(2) + (pos.z - top_vec.z).powi(2)).sqrt();
+        if horiz_to_top <= 1.35 && pos.y >= top_vec.y - 0.45 {
+            reached = true;
+            break;
+        }
+
+        if pos.distance_to(last_progress_pos) > 0.08 {
+            last_progress_pos = pos;
+            last_progress_at = Instant::now();
+        } else if last_progress_at.elapsed() >= Duration::from_secs(3) && !tried_nav_fallback {
+            tried_nav_fallback = true;
+            bot.walk(WalkDirection::None);
+            disable_sprint(bot);
+            let _ = navigate_to_coord(
+                bot,
+                manager,
+                runner,
+                session_id,
+                ladder_top,
+                1.2,
+                "đỉnh thang Boss Map 7",
+            )
+            .await;
+            stop_pathfinding_clean(bot).await;
+            last_progress_pos = bot.position();
+            last_progress_at = Instant::now();
+            continue;
+        }
+
+        let aim = if pos.y < top_vec.y - 0.25 {
+            if let Some((lx, lz)) = ladder_col {
+                let d_col = ((lx as f64 + 0.5 - pos.x).powi(2)
+                    + (lz as f64 + 0.5 - pos.z).powi(2))
+                .sqrt();
+                if d_col > 0.35 {
+                    Vec3::new(lx as f64 + 0.5, pos.y + 1.5, lz as f64 + 0.5)
+                } else {
+                    Vec3::new(top_vec.x, pos.y + 1.5, top_vec.z)
+                }
+            } else {
+                Vec3::new(top_vec.x, pos.y + 1.5, top_vec.z)
+            }
+        } else {
+            Vec3::new(top_vec.x, pos.y + 1.5, top_vec.z)
+        };
+
+        bot.look_at(aim);
+        bot.walk(WalkDirection::Forward);
+        if pos.y < top_vec.y - 0.1 {
+            bot.jump();
+        }
+
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    bot.walk(WalkDirection::None);
+    disable_sprint(bot);
+    if reached {
+        sleep(Duration::from_millis(250)).await;
+    }
+    reached
+}
+
 async fn run_boss_farm_flow(
     bot: Client,
     manager: Arc<BotManager>,
@@ -13814,7 +14362,57 @@ async fn run_boss_farm_flow(
         }
     }
 
-    // STEP 3: Walk to exact Boss Farm anchor coordinate
+    // STEP 2.2: Equip required helmet (e.g. Scuba Helmet for Map 6, Hazmat Helmet for Map 7)
+    if let Some(helmet_name) = route.required_helmet {
+        let _ = equip_helmet_by_name(
+            &bot,
+            &manager,
+            &runner,
+            session_id,
+            helmet_name,
+            &acc_id,
+            &username,
+        )
+        .await;
+        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+            return;
+        }
+    }
+
+    // STEP 2.5: Optional ladder climb waypoint (Map 7 – Acid)
+    if !already_at_arena
+        && let (Some(pre_climb), Some(climb_top)) =
+            (route.pre_climb_coord, route.climb_target_coord)
+    {
+        manager.log_acc(
+            &acc_id,
+            &username,
+            "system",
+            format!(
+                "👹 Đang đi tới chân thang ({:.2}, {:.0}, {:.2}) và leo lên ({:.1}, {:.0}, {:.1})...",
+                pre_climb.x, pre_climb.y, pre_climb.z, climb_top.x, climb_top.y, climb_top.z
+            ),
+        );
+        let _ = climb_ladder_to_coord(
+            &bot,
+            &manager,
+            &runner,
+            session_id,
+            pre_climb,
+            climb_top,
+            route.boss_anchor,
+            &acc_id,
+            &username,
+            route.boss_map_label,
+        )
+        .await;
+        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+            return;
+        }
+        sleep(Duration::from_millis(350)).await;
+    }
+
+    // STEP 3: Walk / swim to exact Boss Farm anchor coordinate
     manager.log_acc(
         &acc_id,
         &username,
@@ -13824,16 +14422,29 @@ async fn run_boss_farm_flow(
             route.boss_map_label, route.boss_anchor.x, route.boss_anchor.y, route.boss_anchor.z
         ),
     );
-    let arrived_anchor = navigate_to_coord(
-        &bot,
-        &manager,
-        &runner,
-        session_id,
-        route.boss_anchor,
-        1.1,
-        route.boss_map_label,
-    )
-    .await;
+    let arrived_anchor = if route.underwater {
+        navigate_underwater_to_coord(
+            &bot,
+            &manager,
+            &runner,
+            session_id,
+            route.boss_anchor,
+            1.4,
+            route.boss_map_label,
+        )
+        .await
+    } else {
+        navigate_to_coord(
+            &bot,
+            &manager,
+            &runner,
+            session_id,
+            route.boss_anchor,
+            1.1,
+            route.boss_map_label,
+        )
+        .await
+    };
     if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
         return;
     }
@@ -13969,6 +14580,9 @@ async fn run_boss_farm_flow(
                 disable_sprint(&bot);
                 chasing = false;
             }
+            if route.underwater {
+                bot.walk(WalkDirection::None);
+            }
             engaged_boss = true;
             last_mob_seen_at = Instant::now();
 
@@ -14011,23 +14625,39 @@ async fn run_boss_farm_flow(
                     .then_with(|| a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal))
             });
             let target = &out_of_range[0];
-            if last_chase_at.elapsed() >= Duration::from_millis(750) || !chasing {
-                last_chase_at = Instant::now();
-                chasing = true;
-                let stop_radius = (farm.attack_range - 0.65).max(1.5) as f32;
-                bot.start_goto_with_opts(
-                    RadiusGoal::new(target.pos, stop_radius),
-                    PathfinderOpts::new()
-                        .allow_mining(false)
-                        .retry_on_no_path(false),
-                );
+            if route.underwater && is_bot_in_water(&bot) {
+                if chasing {
+                    safe_force_stop_pathfinding(&bot);
+                    chasing = false;
+                }
+                bot.look_at(target.pos);
+                bot.walk(WalkDirection::Forward);
+                if bot.position().y < target.pos.y - 0.4 {
+                    bot.jump();
+                }
+                loop_delay = Duration::from_millis(90);
+            } else {
+                if last_chase_at.elapsed() >= Duration::from_millis(750) || !chasing {
+                    last_chase_at = Instant::now();
+                    chasing = true;
+                    let stop_radius = (farm.attack_range - 0.65).max(1.5) as f32;
+                    bot.start_goto_with_opts(
+                        RadiusGoal::new(target.pos, stop_radius),
+                        PathfinderOpts::new()
+                            .allow_mining(false)
+                            .retry_on_no_path(false),
+                    );
+                }
+                loop_delay = Duration::from_millis(150);
             }
-            loop_delay = Duration::from_millis(150);
         } else {
             // No boss / mobs left -> stop chasing and return cleanly to exact boss_anchor!
             if chasing {
                 stop_pathfinding_clean(&bot).await;
                 chasing = false;
+            }
+            if route.underwater {
+                bot.walk(WalkDirection::None);
             }
             let cur = bot.position();
             if cur.distance_to(anchor_vec) > 1.35
@@ -14045,16 +14675,29 @@ async fn run_boss_farm_flow(
                         ),
                     );
                 }
-                let _ = navigate_to_coord(
-                    &bot,
-                    &manager,
-                    &runner,
-                    session_id,
-                    route.boss_anchor,
-                    1.0,
-                    route.boss_map_label,
-                )
-                .await;
+                if route.underwater {
+                    let _ = navigate_underwater_to_coord(
+                        &bot,
+                        &manager,
+                        &runner,
+                        session_id,
+                        route.boss_anchor,
+                        1.3,
+                        route.boss_map_label,
+                    )
+                    .await;
+                } else {
+                    let _ = navigate_to_coord(
+                        &bot,
+                        &manager,
+                        &runner,
+                        session_id,
+                        route.boss_anchor,
+                        1.0,
+                        route.boss_map_label,
+                    )
+                    .await;
+                }
                 loop_delay = Duration::from_millis(200);
             } else {
                 // Standing at boss anchor waiting for spawn -> watch floating hologram ("1m 12s" -> "Sẵn sàng")!
