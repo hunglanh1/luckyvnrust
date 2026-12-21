@@ -849,7 +849,7 @@
       white-space: nowrap;
     }
 
-    .status-badge.farming, .status-badge.online, .status-badge.afk, .status-badge.mob_farming, .status-badge.boss_farming {
+    .status-badge.farming, .status-badge.online, .status-badge.afk, .status-badge.mob_farming, .status-badge.boss_farming, .status-badge.standing {
       background: var(--emerald-bg);
       color: var(--emerald);
       border: 1px solid rgba(23, 102, 65, 0.35);
@@ -4293,6 +4293,7 @@
               <option value="farm">⚔ Farm Mob</option>
               <option value="afk">💤 Khu AFK</option>
               <option value="lobby">🏠 Sảnh chờ</option>
+              <option value="stand">🧍 Đứng im</option>
             </select>
           </div>
         </div>
@@ -4624,32 +4625,35 @@
               <input id="col-stagger" class="input input-mono" type="number" min="0" value="1200" />
             </div>
           </div>
+        </div>
 
-          <div class="form-section-title">Điểm gom đồ &amp; Hướng Bắc</div>
-          <div class="form-grid-3">
-            <div class="field">
-              <label for="col-x">X</label>
-              <input id="col-x" class="input input-mono" type="text" inputmode="decimal" value="5037.56" />
-            </div>
-            <div class="field">
-              <label for="col-y">Y</label>
-              <input id="col-y" class="input input-mono" type="text" inputmode="decimal" value="50" />
-            </div>
-            <div class="field">
-              <label for="col-z">Z</label>
-              <input id="col-z" class="input input-mono" type="text" inputmode="decimal" value="4969.34" />
-            </div>
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+          <div class="form-section-title" style="margin:0;">📍 Tọa độ gom đồ &amp; Hướng nhìn</div>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <button type="button" class="btn btn-xs" id="btn-col-reset-coord">↺ Mặc định</button>
+            <button type="button" class="btn btn-xs btn-gold" id="btn-col-save-coord">💾 Lưu tọa độ</button>
           </div>
-
-          <div class="form-grid-2">
-            <div class="field">
-              <label for="col-yaw">Góc ngang</label>
-              <input id="col-yaw" class="input input-mono" type="text" inputmode="decimal" value="178.9" />
-            </div>
-            <div class="field">
-              <label for="col-pitch">Góc dọc</label>
-              <input id="col-pitch" class="input input-mono" type="text" inputmode="decimal" value="8.1" />
-            </div>
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(96px, 1fr)); gap:8px;">
+          <div class="field">
+            <label for="col-x">X</label>
+            <input id="col-x" class="input input-mono" type="text" inputmode="decimal" value="5037.56" />
+          </div>
+          <div class="field">
+            <label for="col-y">Y</label>
+            <input id="col-y" class="input input-mono" type="text" inputmode="decimal" value="50" />
+          </div>
+          <div class="field">
+            <label for="col-z">Z</label>
+            <input id="col-z" class="input input-mono" type="text" inputmode="decimal" value="4969.34" />
+          </div>
+          <div class="field">
+            <label for="col-yaw">Góc ngang</label>
+            <input id="col-yaw" class="input input-mono" type="text" inputmode="decimal" value="178.9" />
+          </div>
+          <div class="field">
+            <label for="col-pitch">Góc dọc</label>
+            <input id="col-pitch" class="input input-mono" type="text" inputmode="decimal" value="8.1" />
           </div>
         </div>
 
@@ -4824,6 +4828,7 @@
             <select id="farm-target-mode" class="select">
               <option value="all_mobs">Tất cả quái</option>
               <option value="hostile">Chỉ quái thù địch</option>
+              <option value="players_only">Chỉ người chơi</option>
               <option value="custom">Lọc tên / mã quái</option>
             </select>
           </div>
@@ -4841,8 +4846,8 @@
         </div>
 
         <div class="field" id="farm-filter-wrap" style="display:none;">
-          <label for="farm-target-filter">Tên / mã quái cần đánh</label>
-          <input id="farm-target-filter" class="input input-mono" type="text" placeholder="zombie, skeleton, iron_golem, boss" />
+          <label for="farm-target-filter">Tên / mã mục tiêu cần đánh</label>
+          <input id="farm-target-filter" class="input input-mono" type="text" placeholder="zombie, skeleton, iron_golem, boss, ten_nguoi_choi" />
         </div>
 
         <div class="form-grid-2">
@@ -4871,6 +4876,21 @@
             <label class="check-row" for="farm-chase">
               <input id="farm-chase" type="checkbox" />
               Tự di chuyển đuổi theo quái thường
+            </label>
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="toggle-box">
+            <label class="check-row" for="farm-attack-players">
+              <input id="farm-attack-players" type="checkbox" />
+              ⚔ Đánh người chơi
+            </label>
+          </div>
+          <div class="toggle-box" id="farm-ignore-own-wrap" style="display:none;">
+            <label class="check-row" for="farm-ignore-own">
+              <input id="farm-ignore-own" type="checkbox" checked />
+              🛡 Không đánh tài khoản của mình
             </label>
           </div>
         </div>
@@ -5627,6 +5647,7 @@
         mob_farming: "⚔ Farm Mob",
         boss_farming: "👹 Farm Boss",
         afk: "Đang AFK",
+        standing: "🧍 Đứng im",
         collecting: "Đang gom đồ",
         guild_task: "🏰 Guild",
         enchanting: "✨ Enchant",
@@ -6233,7 +6254,7 @@
         const isRel = m.released !== false;
         const isAfk = m.mode === "afk";
         const usedBy = appState.accounts.filter((a) => resolveMapUid(a.map_id) === key).length;
-        const modeLabel = m.mode === "mine" ? "⛏ Đào block" : m.mode === "farm" ? "⚔ Farm Mob" : isAfk ? "💤 Khu AFK" : "🏠 Sảnh chờ";
+        const modeLabel = m.mode === "mine" ? "⛏ Đào block" : m.mode === "farm" ? "⚔ Farm Mob" : m.mode === "stand" ? "🧍 Đứng im" : isAfk ? "💤 Khu AFK" : "🏠 Sảnh chờ";
         const badgeText = isAfk ? "Khu AFK" : `Slot ${m.warp_slot}`;
         const mapIdLow = String(m.id || "").trim().toLowerCase();
         const isSpecialRouteMap = m.mode === "mine" && (mapIdLow === "map6" || mapIdLow === "map8");
@@ -9397,6 +9418,13 @@
       } else if (skillChk) {
         skillChk.disabled = false;
       }
+      if ($("farm-target-mode").value === "players_only" && $("farm-attack-players")) {
+        $("farm-attack-players").checked = true;
+      }
+      if ($("farm-ignore-own-wrap")) {
+        const showIgnoreOwn = ($("farm-attack-players") && $("farm-attack-players").checked) || $("farm-target-mode").value === "players_only";
+        $("farm-ignore-own-wrap").style.display = showIgnoreOwn ? "" : "none";
+      }
       $("farm-filter-wrap").style.display = $("farm-target-mode").value === "custom" ? "flex" : "none";
       $("farm-chase-range-wrap").style.display = $("farm-chase").checked ? "flex" : "none";
       if ($("farm-boss-chase-range-wrap") && $("farm-boss-chase")) {
@@ -9480,6 +9508,8 @@
       $("farm-priority").value = f.priority || "nearest";
       $("farm-max-targets").value = f.max_targets_per_tick ?? 1;
       $("farm-target-filter").value = f.target_filter || "";
+      if ($("farm-attack-players")) $("farm-attack-players").checked = Boolean(f.attack_players) || f.target_mode === "players_only";
+      if ($("farm-ignore-own")) $("farm-ignore-own").checked = f.ignore_own_accounts !== false;
       $("farm-auto-weapon").checked = f.auto_equip_weapon !== false;
       $("farm-cooldown").checked = f.use_attack_cooldown !== false;
       $("farm-look").checked = f.look_at_target !== false;
@@ -9532,7 +9562,7 @@
       $("map-slot").required = !isAfk;
       $("map-route-mode-field").style.display = showRouteMode ? "flex" : "none";
       $("map-entrance-group").style.display = isAfk ? "flex" : "none";
-      $("map-dest-heading").textContent = isAfk ? "Vị trí đứng AFK" : "Tọa độ đích";
+      $("map-dest-heading").textContent = isAfk ? "Vị trí đứng AFK" : mode === "stand" ? "Vị trí đứng im" : "Tọa độ đích";
     }
 
     function openMapModal(map = null, asDuplicate = false) {
@@ -9821,7 +9851,7 @@
           await apiPost("/api/accounts/mine/nuker", { ids: [id], enabled });
           toast(
             enabled
-              ? "Đã BẬT Nuker — bot sẽ đào block xung quanh trừ block dưới chân rồi quay về /autoclick!"
+              ? "Đã BẬT Nuker — chỉ đào block trên mặt đất, xong tự /autoclick dưới chân và kiểm tra lại mỗi 5 phút!"
               : "Đã TẮT Nuker.",
             enabled ? "ok" : "info"
           );
@@ -10728,6 +10758,7 @@
 
     $("btn-open-farm").addEventListener("click", openFarmModal);
     $("farm-target-mode").addEventListener("change", syncFarmModalFields);
+    if ($("farm-attack-players")) $("farm-attack-players").addEventListener("change", syncFarmModalFields);
     $("farm-chase").addEventListener("change", syncFarmModalFields);
     if ($("farm-boss-chase")) $("farm-boss-chase").addEventListener("change", syncFarmModalFields);
     $("farm-auto-skill").addEventListener("change", syncFarmModalFields);
@@ -10779,6 +10810,8 @@
           look_at_target: $("farm-look").checked,
           target_mode: $("farm-target-mode").value,
           target_filter: $("farm-target-filter").value.trim(),
+          attack_players: ($("farm-attack-players") ? $("farm-attack-players").checked : false) || $("farm-target-mode").value === "players_only",
+          ignore_own_accounts: $("farm-ignore-own") ? $("farm-ignore-own").checked : true,
           max_targets_per_tick: parseInt($("farm-max-targets").value, 10) || 1,
           priority: $("farm-priority").value,
           auto_chase: $("farm-chase").checked,
@@ -10808,6 +10841,8 @@
         look_at_target: $("farm-look").checked,
         target_mode: $("farm-target-mode").value,
         target_filter: $("farm-target-filter").value.trim(),
+        attack_players: ($("farm-attack-players") ? $("farm-attack-players").checked : false) || $("farm-target-mode").value === "players_only",
+        ignore_own_accounts: $("farm-ignore-own") ? $("farm-ignore-own").checked : true,
         max_targets_per_tick: parseInt($("farm-max-targets").value, 10) || 1,
         priority: $("farm-priority").value,
         auto_chase: $("farm-chase").checked,
@@ -10860,6 +10895,31 @@
       colPickedSlots.clear();
       colPickedItems.clear();
       syncAllPickedViews();
+    });
+
+    function saveCollectCoordCfg(showToast = false) {
+      localStorage.setItem("lm_collect_cfg", JSON.stringify({
+        x: $("col-x").value.trim(),
+        y: $("col-y").value.trim(),
+        z: $("col-z").value.trim(),
+        yaw: $("col-yaw").value.trim(),
+        pitch: $("col-pitch").value.trim(),
+        stagger_ms: parseInt($("col-stagger").value, 10) || 1200,
+      }));
+      if (showToast) toast("Đã lưu tọa độ gom đồ!", "ok");
+    }
+    $("btn-col-save-coord").addEventListener("click", () => saveCollectCoordCfg(true));
+    $("btn-col-reset-coord").addEventListener("click", () => {
+      $("col-x").value = "5037.56";
+      $("col-y").value = "50";
+      $("col-z").value = "4969.34";
+      $("col-yaw").value = "178.9";
+      $("col-pitch").value = "8.1";
+      saveCollectCoordCfg(false);
+      toast("Đã khôi phục tọa độ gom đồ mặc định.", "info");
+    });
+    ["col-x", "col-y", "col-z", "col-yaw", "col-pitch"].forEach((id) => {
+      $(id).addEventListener("change", () => saveCollectCoordCfg(false));
     });
 
     $("form-collect").addEventListener("submit", async (e) => {
