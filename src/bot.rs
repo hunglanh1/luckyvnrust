@@ -14010,7 +14010,7 @@ async fn equip_helmet_by_name(
 
     if !is_cursor_carried_empty(bot) {
         // Player inventory helmet armor slot is menu index 5
-        handle.left_click(5);
+        handle.left_click(5usize);
         sleep(Duration::from_millis(240)).await;
         if !is_cursor_carried_empty(bot) {
             // Put swapped-out helmet back into the source slot first, or any verified empty slot
