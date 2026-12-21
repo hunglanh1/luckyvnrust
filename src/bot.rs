@@ -7148,11 +7148,15 @@ fn start_position_watchdog(bot: Client, manager: Arc<BotManager>, runner: Arc<Ac
                 }
             } else if phase == "nuker" && has_nuker_task {
                 2.5
+            } else if phase == "afk" {
+                1.8
             } else {
                 1.2
             };
             let dy_drift_tol = if phase == "nuker" && has_nuker_task {
                 4.5
+            } else if phase == "afk" {
+                2.5
             } else {
                 2.2
             };
@@ -7215,16 +7219,32 @@ fn start_position_watchdog(bot: Client, manager: Arc<BotManager>, runner: Arc<Ac
                         let acc_clone = acc.clone();
                         let map_clone = map.clone();
                         rnr.spawn_flow_task(async move {
-                            let arrived = navigate_to_coord(
-                                &bot_clone,
-                                &mgr_clone,
-                                &rnr_clone,
-                                session_id,
-                                target_coord,
-                                0.85,
-                                &map_clone.name,
-                            )
-                            .await;
+                            let arrived = if map_clone.mode == "afk"
+                                && is_coord_near_water(&bot_clone, target_coord, 3)
+                            {
+                                navigate_to_water_target(
+                                    &bot_clone,
+                                    &mgr_clone,
+                                    &rnr_clone,
+                                    session_id,
+                                    target_coord,
+                                    0.9,
+                                    &map_clone.name,
+                                    false,
+                                )
+                                .await
+                            } else {
+                                navigate_to_coord(
+                                    &bot_clone,
+                                    &mgr_clone,
+                                    &rnr_clone,
+                                    session_id,
+                                    target_coord,
+                                    0.85,
+                                    &map_clone.name,
+                                )
+                                .await
+                            };
                             if !rnr_clone.is_session_valid(&bot_clone, session_id) {
                                 return;
                             }
@@ -9524,12 +9544,49 @@ async fn di_vao_khu_afk(
         &acc.username,
         "system",
         format!(
-            "Đang di chuyển tới vị trí AFK ({}, {}, {}) bằng Azalea...",
+            "Đang di chuyển tới vị trí AFK ({}, {}, {})...",
             afk_spot.x, afk_spot.y, afk_spot.z
         ),
     );
 
-    let arrived_afk = navigate_to_coord(bot, manager, runner, session_id, afk_spot, 0.85, "vị trí AFK").await;
+    if !is_chunk_loaded_at(bot, afk_spot.to_block_pos()) {
+        let wait_deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < wait_deadline {
+            if !runner.is_session_valid(bot, session_id) {
+                return false;
+            }
+            if is_chunk_loaded_at(bot, afk_spot.to_block_pos()) {
+                break;
+            }
+            sleep(Duration::from_millis(75)).await;
+        }
+    }
+
+    let afk_in_water = is_coord_near_water(bot, afk_spot, 3);
+    let arrived_afk = if afk_in_water {
+        manager.log_acc(
+            &acc.id,
+            &acc.username,
+            "system",
+            "💧 Phát hiện vị trí AFK ở khu vực nước — đi thẳng xuống nước tới điểm AFK...",
+        );
+        navigate_to_water_target(
+            bot,
+            manager,
+            runner,
+            session_id,
+            afk_spot,
+            0.9,
+            "vị trí AFK",
+            false,
+        )
+        .await
+    } else {
+        navigate_to_coord(bot, manager, runner, session_id, afk_spot, 0.85, "vị trí AFK").await
+    };
+    stop_pathfinding_clean(bot).await;
+    bot.walk(WalkDirection::None);
+    disable_sprint(bot);
     if !arrived_afk {
         manager.log_acc(
             &acc.id,
@@ -14050,6 +14107,37 @@ async fn equip_helmet_by_name(
     equipped_ok
 }
 
+fn is_water_block_state(st: azalea::block::BlockState) -> bool {
+    if st == azalea::block::BlockState::AIR || st.is_air() {
+        return false;
+    }
+    let bt = Box::<dyn azalea::block::BlockTrait>::from(st);
+    matches!(
+        bt.id(),
+        "water" | "bubble_column" | "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass"
+    )
+}
+
+fn is_dry_passable_state(st: azalea::block::BlockState) -> bool {
+    azalea::pathfinder::world::is_block_state_passable(st)
+}
+
+fn is_solid_blocking_state(st: azalea::block::BlockState) -> bool {
+    !is_dry_passable_state(st) && !is_water_block_state(st)
+}
+
+fn is_dry_standable_at(guard: &azalea::world::Instance, bp: BlockPos) -> bool {
+    guard
+        .get_block_state(bp.down(1))
+        .is_some_and(is_solid_blocking_state)
+        && guard
+            .get_block_state(bp)
+            .is_some_and(is_dry_passable_state)
+        && guard
+            .get_block_state(bp.up(1))
+            .is_some_and(is_dry_passable_state)
+}
+
 fn is_bot_in_water(bot: &Client) -> bool {
     if bot
         .get_component::<azalea::entity::Physics>()
@@ -14067,20 +14155,239 @@ fn is_bot_in_water(bot: &Client) -> bool {
     let world = bot.world();
     let guard = world.read();
     for bp in [feet, head] {
-        if let Some(st) = guard.get_block_state(bp) {
-            let bt = Box::<dyn azalea::block::BlockTrait>::from(st);
-            if bt.id() == "water" {
-                return true;
+        if guard.get_block_state(bp).is_some_and(is_water_block_state) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_coord_near_water(bot: &Client, coord: Coord, radius: i32) -> bool {
+    let cx = coord.x.floor() as i32;
+    let cy = coord.y.floor() as i32;
+    let cz = coord.z.floor() as i32;
+    let world = bot.world();
+    let guard = world.read();
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            for dy in -1..=2 {
+                let bp = BlockPos::new(cx + dx, cy + dy, cz + dz);
+                if guard.get_block_state(bp).is_some_and(is_water_block_state) {
+                    return true;
+                }
             }
         }
     }
     false
 }
 
-/// 3D underwater navigator: Azalea's default `basic_move` always jumps in water, so after
-/// approaching over land into the ocean we drive swimming/diving directly without jumping
-/// when above the target Y coordinate.
-async fn navigate_underwater_to_coord(
+fn has_step_obstacle_ahead(bot: &Client, dest_vec: Vec3) -> bool {
+    let pos = bot.position();
+    let dx = dest_vec.x - pos.x;
+    let dz = dest_vec.z - pos.z;
+    let horiz = (dx * dx + dz * dz).sqrt();
+    if horiz < 0.25 {
+        return false;
+    }
+    let ux = dx / horiz;
+    let uz = dz / horiz;
+    let by = pos.y.floor() as i32;
+    let world = bot.world();
+    let guard = world.read();
+    for dist in [0.65_f64, 1.05_f64] {
+        let rx = (pos.x + ux * dist).floor() as i32;
+        let rz = (pos.z + uz * dist).floor() as i32;
+        let feet_ahead = BlockPos::new(rx, by, rz);
+        let solid_low = guard
+            .get_block_state(feet_ahead)
+            .is_some_and(is_solid_blocking_state);
+        let clear_mid = guard
+            .get_block_state(feet_ahead.up(1))
+            .is_some_and(is_dry_passable_state);
+        let clear_top = guard
+            .get_block_state(feet_ahead.up(2))
+            .is_some_and(is_dry_passable_state);
+        if solid_low && clear_mid && clear_top {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether walking straight from `bot.position()` toward `dest_vec` reaches open water
+/// within `max_dist` without hitting a 2+ block solid wall or unloaded chunk.
+fn has_clear_water_ahead(bot: &Client, dest_vec: Vec3, max_dist: f64) -> bool {
+    let pos = bot.position();
+    let dx = dest_vec.x - pos.x;
+    let dz = dest_vec.z - pos.z;
+    let horiz = (dx * dx + dz * dz).sqrt();
+    if horiz < 0.3 {
+        return false;
+    }
+    let ux = dx / horiz;
+    let uz = dz / horiz;
+    let by = pos.y.floor() as i32;
+    let min_drop_y = (by - 35).max(dest_vec.y.floor() as i32 - 4);
+    let max_step = horiz.min(max_dist);
+    let world = bot.world();
+    let guard = world.read();
+
+    let mut d = 0.75_f64;
+    while d <= max_step + 0.01 {
+        let rx = (pos.x + ux * d).floor() as i32;
+        let rz = (pos.z + uz * d).floor() as i32;
+        let Some(st_low) = guard.get_block_state(BlockPos::new(rx, by, rz)) else {
+            return false;
+        };
+        let Some(st_mid) = guard.get_block_state(BlockPos::new(rx, by + 1, rz)) else {
+            return false;
+        };
+        let st_top = guard.get_block_state(BlockPos::new(rx, by + 2, rz));
+        let mid_solid = is_solid_blocking_state(st_mid);
+        let low_solid = is_solid_blocking_state(st_low);
+        let top_solid = st_top.is_some_and(is_solid_blocking_state);
+        if mid_solid && (low_solid || top_solid) {
+            return false;
+        }
+        for y in (min_drop_y..=(by + 1)).rev() {
+            let Some(st) = guard.get_block_state(BlockPos::new(rx, y, rz)) else {
+                break;
+            };
+            if !is_dry_passable_state(st) {
+                if is_water_block_state(st) {
+                    return true;
+                }
+                break;
+            }
+        }
+        d += 0.75;
+    }
+    false
+}
+
+fn find_nearest_water_shore_block(bot: &Client, dest_vec: Vec3) -> Option<BlockPos> {
+    let bot_pos = bot.position();
+    let bot_to_dest = bot_pos.distance_to(dest_vec);
+    let bot_y = bot_pos.y.floor() as i32;
+    let dest_y = dest_vec.y.floor() as i32;
+    let min_y = (bot_y - 14).max(dest_y - 2);
+    let max_y = bot_y + 10;
+
+    let world = bot.world();
+    let guard = world.read();
+
+    let scan_area = |center_x: i32,
+                     center_z: i32,
+                     radius: i32,
+                     require_closer_than_bot: bool|
+     -> Option<BlockPos> {
+        let mut best: Option<(BlockPos, f64)> = None;
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                let x = center_x + dx;
+                let z = center_z + dz;
+                for y in min_y..=max_y {
+                    let bp = BlockPos::new(x, y, z);
+                    if !is_dry_standable_at(&guard, bp) {
+                        continue;
+                    }
+                    let mut touches_water = false;
+                    'water_check: for (ox, oz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        for step in 1..=2 {
+                            let wx = x + ox * step;
+                            let wz = z + oz * step;
+                            let drop_min = y - 30;
+                            for wy in (drop_min..=y).rev() {
+                                let Some(st) = guard.get_block_state(BlockPos::new(wx, wy, wz))
+                                else {
+                                    break;
+                                };
+                                if !is_dry_passable_state(st) {
+                                    if is_water_block_state(st) {
+                                        touches_water = true;
+                                        break 'water_check;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !touches_water {
+                        continue;
+                    }
+                    let c = bp.center();
+                    let d_dest = c.distance_to(dest_vec);
+                    if require_closer_than_bot && d_dest >= bot_to_dest {
+                        continue;
+                    }
+                    let score = d_dest + 0.20 * c.distance_to(bot_pos);
+                    if best.is_none_or(|(_, bs)| score < bs) {
+                        best = Some((bp, score));
+                    }
+                }
+            }
+        }
+        best.map(|(bp, _)| bp)
+    };
+
+    scan_area(dest_vec.x.floor() as i32, dest_vec.z.floor() as i32, 22, false)
+        .or_else(|| scan_area(bot_pos.x.floor() as i32, bot_pos.z.floor() as i32, 24, true))
+}
+
+async fn run_short_dry_leg_until_water<G: azalea::pathfinder::goals::Goal + Send + Sync + 'static>(
+    bot: &Client,
+    runner: &AccountRunner,
+    session_id: u64,
+    goal: G,
+    dest_vec: Vec3,
+    max_dur: Duration,
+    allow_high_drop: bool,
+) {
+    let opts = PathfinderOpts::new()
+        .allow_mining(false)
+        .retry_on_no_path(false)
+        .min_timeout(PathfinderTimeout::Time(Duration::from_secs(1)))
+        .max_timeout(PathfinderTimeout::Time(Duration::from_secs(4)));
+    let opts = if allow_high_drop {
+        opts.successors_fn(map6_map8_high_drop_move)
+    } else {
+        opts
+    };
+
+    bot.start_goto_with_opts(goal, opts);
+    let started = Instant::now();
+    let mut last_progress_pos = bot.position();
+    let mut last_progress_at = Instant::now();
+
+    while started.elapsed() < max_dur {
+        sleep(Duration::from_millis(100)).await;
+        if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+            break;
+        }
+        if is_bot_in_water(bot) || has_clear_water_ahead(bot, dest_vec, 10.0) {
+            break;
+        }
+        if bot.is_goto_target_reached() {
+            break;
+        }
+        let pos = bot.position();
+        if pos.distance_to(last_progress_pos) > 0.15 {
+            last_progress_pos = pos;
+            last_progress_at = Instant::now();
+        } else if last_progress_at.elapsed() >= Duration::from_millis(2200) {
+            break;
+        }
+    }
+    stop_pathfinding_clean(bot).await;
+}
+
+/// Unified water-entry & 3D swim/dive navigator for BOTH AFK water pools and Boss Farm Map 6 (Ocean).
+/// - Phase 1 walks ONLY to the nearest dry shore/edge facing `dest` (NEVER calls Azalea A* on `dest`
+///   with lateral escape circling around water!).
+/// - Phase 2 jumps straight over any 1-block pool curb / dock lip into water and steers 3D directly
+///   to `dest` (sinking smoothly without jumping when above `dest.y`, floating up when below `dest.y`).
+#[allow(clippy::too_many_arguments)]
+async fn navigate_to_water_target(
     bot: &Client,
     manager: &Arc<BotManager>,
     runner: &AccountRunner,
@@ -14088,112 +14395,244 @@ async fn navigate_underwater_to_coord(
     dest: Coord,
     arrival_radius: f64,
     label: &str,
+    allow_high_drop: bool,
 ) -> bool {
-    let dest_vec = dest.to_vec3();
-    let start_pos = bot.position();
-    let start_horiz = ((start_pos.x - dest_vec.x).powi(2) + (start_pos.z - dest_vec.z).powi(2)).sqrt();
-    if start_horiz <= arrival_radius && (start_pos.y - dest_vec.y).abs() <= 1.5 {
-        return true;
+    if allow_high_drop {
+        bot.set_anti_knockback(true, 0.0, 0.0);
     }
 
-    // Phase A: Overland / surface approach to enter the ocean area when still dry and far away
-    if !is_bot_in_water(bot) && start_horiz > 6.0 {
-        let _ = navigate_to_coord_opts(
-            bot,
-            manager,
-            runner,
-            session_id,
-            dest,
-            arrival_radius.max(2.0),
-            label,
-            true,
-        )
-        .await;
-        if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
-            return false;
+    let reached = async {
+        let dest_vec = dest.to_vec3();
+
+        // Wait briefly for chunks near bot / toward target to load before scanning water shore
+        {
+            let init_pos = bot.position();
+            let dx = dest_vec.x - init_pos.x;
+            let dz = dest_vec.z - init_pos.z;
+            let hlen = (dx * dx + dz * dz).sqrt().max(0.1);
+            let probe_d = hlen.min(18.0);
+            let probe_bp = BlockPos::new(
+                (init_pos.x + (dx / hlen) * probe_d).floor() as i32,
+                init_pos.y.floor() as i32,
+                (init_pos.z + (dz / hlen) * probe_d).floor() as i32,
+            );
+            let wait_deadline = Instant::now() + Duration::from_millis(800);
+            while Instant::now() < wait_deadline {
+                if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+                    return false;
+                }
+                if is_chunk_loaded_at(bot, probe_bp) || is_chunk_loaded_at(bot, dest.to_block_pos()) {
+                    break;
+                }
+                sleep(Duration::from_millis(75)).await;
+            }
         }
-        let p = bot.position();
-        let h = ((p.x - dest_vec.x).powi(2) + (p.z - dest_vec.z).powi(2)).sqrt();
-        if h <= arrival_radius && (p.y - dest_vec.y).abs() <= 1.5 {
+
+        let start_pos = bot.position();
+        let start_horiz =
+            ((start_pos.x - dest_vec.x).powi(2) + (start_pos.z - dest_vec.z).powi(2)).sqrt();
+        if start_horiz <= arrival_radius && (start_pos.y - dest_vec.y).abs() <= 1.6 {
+            stop_pathfinding_clean(bot).await;
+            bot.walk(WalkDirection::None);
+            disable_sprint(bot);
             return true;
         }
-    }
 
-    // Phase B: Direct 3D swim / dive controller
-    stop_pathfinding_clean(bot).await;
-    apply_bot_power_profile(bot, runner, 25, 20, 6);
-
-    let started = Instant::now();
-    let mut last_progress_pos = bot.position();
-    let mut last_progress_at = Instant::now();
-    let mut dry_stuck_since: Option<Instant> = None;
-    let mut reached = false;
-
-    while started.elapsed() < Duration::from_secs(35) {
-        if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
-            break;
-        }
-        let pos = bot.position();
-        let horiz = ((pos.x - dest_vec.x).powi(2) + (pos.z - dest_vec.z).powi(2)).sqrt();
-        let dy = dest_vec.y - pos.y;
-        if horiz <= arrival_radius && dy.abs() <= 1.5 {
-            reached = true;
-            break;
-        }
-
-        let in_water = is_bot_in_water(bot);
-        if pos.distance_to(last_progress_pos) > 0.12 {
-            last_progress_pos = pos;
-            last_progress_at = Instant::now();
-            dry_stuck_since = None;
-        }
-
-        let aim_y = dest_vec.y + if dy < -0.5 { 0.0 } else { 1.0 };
-        bot.look_at(Vec3::new(dest_vec.x, aim_y, dest_vec.z));
-        bot.walk(WalkDirection::Forward);
-
-        if in_water {
-            dry_stuck_since = None;
-            if pos.y < dest_vec.y - 0.35 {
-                bot.jump();
-            } else if pos.y <= dest_vec.y + 1.5
-                && last_progress_at.elapsed() >= Duration::from_millis(600)
-            {
-                bot.jump();
-                last_progress_at = Instant::now();
+        // Phase 1: Dry approach strictly to the water edge (up to 3 short legs)
+        for _ in 0..3 {
+            if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+                return false;
             }
-            // When pos.y > dest_vec.y + 0.5, intentionally do NOT jump so bot dives smoothly!
-        } else {
-            let stuck_t = *dry_stuck_since.get_or_insert_with(Instant::now);
-            if stuck_t.elapsed() >= Duration::from_millis(1800) {
-                bot.walk(WalkDirection::None);
-                disable_sprint(bot);
-                let _ = navigate_to_coord_opts(
+            if is_bot_in_water(bot) || has_clear_water_ahead(bot, dest_vec, 12.0) {
+                break;
+            }
+            let pos_before = bot.position();
+            let d_before = pos_before.distance_to(dest_vec);
+            if let Some(shore_bp) = find_nearest_water_shore_block(bot, dest_vec) {
+                run_short_dry_leg_until_water(
                     bot,
-                    manager,
                     runner,
                     session_id,
-                    dest,
-                    arrival_radius.max(2.0),
-                    label,
-                    true,
+                    BlockPosGoal(shore_bp),
+                    dest_vec,
+                    Duration::from_secs(10),
+                    allow_high_drop,
                 )
                 .await;
-                stop_pathfinding_clean(bot).await;
-                dry_stuck_since = None;
-                last_progress_pos = bot.position();
-                last_progress_at = Instant::now();
-            } else if last_progress_at.elapsed() >= Duration::from_millis(550) {
-                bot.jump();
-                last_progress_at = Instant::now();
+            } else {
+                let dx = dest_vec.x - pos_before.x;
+                let dz = dest_vec.z - pos_before.z;
+                let hlen = (dx * dx + dz * dz).sqrt().max(0.1);
+                let step = hlen.min(22.0);
+                let gx = (pos_before.x + (dx / hlen) * step).floor() as i32;
+                let gz = (pos_before.z + (dz / hlen) * step).floor() as i32;
+                run_short_dry_leg_until_water(
+                    bot,
+                    runner,
+                    session_id,
+                    XZGoal { x: gx, z: gz },
+                    dest_vec,
+                    Duration::from_secs(8),
+                    allow_high_drop,
+                )
+                .await;
+            }
+            if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+                return false;
+            }
+            let pos_after = bot.position();
+            let moved_closer = d_before - pos_after.distance_to(dest_vec);
+            if pos_after.distance_to(pos_before) < 0.6 && moved_closer < 0.6 {
+                break;
             }
         }
 
-        sleep(Duration::from_millis(60)).await;
-    }
+        // Phase 2: Jump straight into water & 3D swim / dive / stand at exact `dest`
+        let _ = label;
+        stop_pathfinding_clean(bot).await;
+        apply_bot_power_profile(bot, runner, 25, 20, 6);
 
-    bot.walk(WalkDirection::None);
-    disable_sprint(bot);
+        let started = Instant::now();
+        let mut last_progress_pos = bot.position();
+        let mut last_progress_at = Instant::now();
+        let mut dry_stuck_since: Option<Instant> = None;
+        let mut detour_count: u8 = 0;
+        let mut ok = false;
+
+        while started.elapsed() < Duration::from_secs(45) {
+            if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+                break;
+            }
+            let pos = bot.position();
+            let horiz = ((pos.x - dest_vec.x).powi(2) + (pos.z - dest_vec.z).powi(2)).sqrt();
+            let dy = (pos.y - dest_vec.y).abs();
+            if horiz <= arrival_radius && dy <= 1.6 {
+                bot.walk(WalkDirection::None);
+                disable_sprint(bot);
+                sleep(Duration::from_millis(120)).await;
+                ok = true;
+                break;
+            }
+
+            if pos.distance_to(last_progress_pos) > 0.12 {
+                last_progress_pos = pos;
+                last_progress_at = Instant::now();
+                dry_stuck_since = None;
+            }
+
+            if is_bot_in_water(bot) {
+                dry_stuck_since = None;
+                if horiz <= 0.35 {
+                    bot.walk(WalkDirection::None);
+                    disable_sprint(bot);
+                    if pos.y < dest_vec.y - 0.35 {
+                        bot.jump();
+                    }
+                } else if pos.y > dest_vec.y + 0.6 {
+                    // Above target depth -> look down & dive smoothly WITHOUT jumping!
+                    bot.look_at(Vec3::new(dest_vec.x, dest_vec.y, dest_vec.z));
+                    if horiz > 2.5 {
+                        bot.sprint(SprintDirection::Forward);
+                    } else {
+                        bot.walk(WalkDirection::Forward);
+                    }
+                } else if pos.y < dest_vec.y - 0.35 {
+                    // Below target depth -> look slightly up & float upward
+                    bot.look_at(Vec3::new(dest_vec.x, dest_vec.y + 1.0, dest_vec.z));
+                    if horiz > 3.5 {
+                        bot.sprint(SprintDirection::Forward);
+                    } else {
+                        bot.walk(WalkDirection::Forward);
+                    }
+                    bot.jump();
+                } else {
+                    // At correct Y band (AFK pool or underwater boss floor)
+                    bot.look_at(Vec3::new(dest_vec.x, pos.y + 1.0, dest_vec.z));
+                    if horiz > 4.0 {
+                        bot.sprint(SprintDirection::Forward);
+                    } else {
+                        bot.walk(WalkDirection::Forward);
+                    }
+                    if last_progress_at.elapsed() >= Duration::from_millis(650) {
+                        bot.jump();
+                        last_progress_at = Instant::now();
+                    }
+                }
+            } else {
+                // Still dry on shore / pool rim / dock -> walk/sprint straight toward water & hop curbs
+                bot.look_at(Vec3::new(dest_vec.x, pos.y + 0.8, dest_vec.z));
+                if horiz > 3.5 && has_clear_water_ahead(bot, dest_vec, 12.0) {
+                    bot.sprint(SprintDirection::Forward);
+                } else {
+                    bot.walk(WalkDirection::Forward);
+                }
+                if has_step_obstacle_ahead(bot, dest_vec) {
+                    bot.jump();
+                } else if last_progress_at.elapsed() >= Duration::from_millis(450) {
+                    bot.jump();
+                    last_progress_at = Instant::now();
+                }
+
+                let stuck_t = *dry_stuck_since.get_or_insert_with(Instant::now);
+                if stuck_t.elapsed() >= Duration::from_millis(2000) && detour_count < 3 {
+                    detour_count += 1;
+                    bot.walk(WalkDirection::None);
+                    disable_sprint(bot);
+                    if let Some(shore_bp) = find_nearest_water_shore_block(bot, dest_vec) {
+                        run_short_dry_leg_until_water(
+                            bot,
+                            runner,
+                            session_id,
+                            BlockPosGoal(shore_bp),
+                            dest_vec,
+                            Duration::from_secs(6),
+                            allow_high_drop,
+                        )
+                        .await;
+                    } else {
+                        // Brief sidestep around a pillar/railing (alternating ±65°)
+                        let sign = if detour_count % 2 == 1 { 1.0_f64 } else { -1.0_f64 };
+                        let (sin_a, cos_a) = (65.0_f64 * sign).to_radians().sin_cos();
+                        let dx = dest_vec.x - pos.x;
+                        let dz = dest_vec.z - pos.z;
+                        let hlen = (dx * dx + dz * dz).sqrt().max(0.1);
+                        let ux = (dx / hlen) * cos_a - (dz / hlen) * sin_a;
+                        let uz = (dx / hlen) * sin_a + (dz / hlen) * cos_a;
+                        let side_started = Instant::now();
+                        while side_started.elapsed() < Duration::from_millis(550) {
+                            if !runner.is_session_valid(bot, session_id)
+                                || runner.is_task_cancelled()
+                                || is_bot_in_water(bot)
+                            {
+                                break;
+                            }
+                            let cp = bot.position();
+                            bot.look_at(Vec3::new(cp.x + ux * 3.0, cp.y + 0.8, cp.z + uz * 3.0));
+                            bot.walk(WalkDirection::Forward);
+                            bot.jump();
+                            sleep(Duration::from_millis(60)).await;
+                        }
+                        bot.walk(WalkDirection::None);
+                        disable_sprint(bot);
+                    }
+                    dry_stuck_since = None;
+                    last_progress_pos = bot.position();
+                    last_progress_at = Instant::now();
+                }
+            }
+
+            sleep(Duration::from_millis(60)).await;
+        }
+
+        bot.walk(WalkDirection::None);
+        disable_sprint(bot);
+        ok
+    }
+    .await;
+
+    if allow_high_drop && runner.is_session_valid(bot, session_id) {
+        bot.set_anti_knockback(manager.get_settings().anti_knockback_enabled, 0.0, 0.0);
+    }
     reached
 }
 
@@ -14550,7 +14989,7 @@ async fn run_boss_farm_flow(
         ),
     );
     let arrived_anchor = if route.underwater {
-        navigate_underwater_to_coord(
+        navigate_to_water_target(
             &bot,
             &manager,
             &runner,
@@ -14558,6 +14997,7 @@ async fn run_boss_farm_flow(
             route.boss_anchor,
             1.4,
             route.boss_map_label,
+            true,
         )
         .await
     } else {
@@ -14752,15 +15192,30 @@ async fn run_boss_farm_flow(
                     .then_with(|| a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal))
             });
             let target = &out_of_range[0];
-            if route.underwater && is_bot_in_water(&bot) {
+            if route.underwater {
                 if chasing {
                     safe_force_stop_pathfinding(&bot);
                     chasing = false;
                 }
                 bot.look_at(target.pos);
-                bot.walk(WalkDirection::Forward);
-                if bot.position().y < target.pos.y - 0.4 {
-                    bot.jump();
+                if is_bot_in_water(&bot) {
+                    if target.dist > 4.0 {
+                        bot.sprint(SprintDirection::Forward);
+                    } else {
+                        bot.walk(WalkDirection::Forward);
+                    }
+                    if bot.position().y < target.pos.y - 0.4 {
+                        bot.jump();
+                    }
+                } else {
+                    if target.dist > 4.0 {
+                        bot.sprint(SprintDirection::Forward);
+                    } else {
+                        bot.walk(WalkDirection::Forward);
+                    }
+                    if has_step_obstacle_ahead(&bot, target.pos) {
+                        bot.jump();
+                    }
                 }
                 loop_delay = Duration::from_millis(90);
             } else {
@@ -14803,7 +15258,7 @@ async fn run_boss_farm_flow(
                     );
                 }
                 if route.underwater {
-                    let _ = navigate_underwater_to_coord(
+                    let _ = navigate_to_water_target(
                         &bot,
                         &manager,
                         &runner,
@@ -14811,6 +15266,7 @@ async fn run_boss_farm_flow(
                         route.boss_anchor,
                         1.3,
                         route.boss_map_label,
+                        true,
                     )
                     .await;
                 } else {
