@@ -100,7 +100,7 @@ pub struct MapConfig {
     #[serde(default)]
     pub purpose: String,
     #[serde(default = "default_map_mode")]
-    pub mode: String, // "mine" | "afk" | "lobby"
+    pub mode: String, // "mine" | "farm" | "afk" | "lobby" | "stand"
     #[serde(default = "default_map_route_mode")]
     pub route_mode: String, // "far" (Map 6/8 reverse portal) | "normal" (direct warp)
     pub warp_slot: usize,
@@ -186,9 +186,13 @@ pub struct FarmSettings {
     #[serde(default = "default_true")]
     pub look_at_target: bool,
     #[serde(default = "default_farm_target_mode")]
-    pub target_mode: String, // "all_mobs" | "hostile" | "custom"
+    pub target_mode: String, // "all_mobs" | "hostile" | "players_only" | "custom"
     #[serde(default)]
     pub target_filter: String,
+    #[serde(default)]
+    pub attack_players: bool,
+    #[serde(default = "default_true")]
+    pub ignore_own_accounts: bool,
     #[serde(default = "default_farm_max_targets")]
     pub max_targets_per_tick: usize,
     #[serde(default = "default_farm_priority")]
@@ -247,6 +251,8 @@ impl Default for FarmSettings {
             look_at_target: true,
             target_mode: default_farm_target_mode(),
             target_filter: String::new(),
+            attack_players: false,
+            ignore_own_accounts: true,
             max_targets_per_tick: default_farm_max_targets(),
             priority: default_farm_priority(),
             auto_chase: false,
@@ -1548,6 +1554,7 @@ struct AccountRuntimeInner {
     last_power_tps: u32,
     last_view_dist: u8,
     last_score_emit: Instant,
+    #[allow(dead_code)]
     last_mine_reset_at: Option<Instant>,
     last_tool_retry_at: Option<Instant>,
     tool_override_until: Option<Instant>,
@@ -1709,7 +1716,7 @@ fn sync_power_profile_for_phase_with_min_vd(
                     (10, 10, 2)
                 }
             }
-            "afk" | "online" => (6, 6, 2),
+            "afk" | "online" | "standing" => (6, 6, 2),
             _ => (20, 20, 2),
         }
     };
@@ -2758,6 +2765,10 @@ impl BotManager {
         if map.id.is_empty() || map.name.is_empty() {
             return Err("Mã Map (ID) và Tên hiển thị không được để trống.".to_string());
         }
+        map.mode = match map.mode.trim().to_ascii_lowercase().as_str() {
+            "mine" | "farm" | "afk" | "lobby" | "stand" => map.mode.trim().to_ascii_lowercase(),
+            _ => "mine".to_string(),
+        };
         map.nuker = None;
         map.route_mode = if map.route_mode.trim().eq_ignore_ascii_case("normal") {
             "normal".to_string()
@@ -3146,8 +3157,14 @@ impl BotManager {
         farm.skill_cooldown_secs = farm.skill_cooldown_secs.clamp(1.0, 120.0);
         farm.skill_range = farm.skill_range.clamp(2.0, 32.0);
         farm.target_filter = farm.target_filter.trim().to_string();
-        if !matches!(farm.target_mode.as_str(), "all_mobs" | "hostile" | "custom") {
+        if !matches!(
+            farm.target_mode.as_str(),
+            "all_mobs" | "hostile" | "players_only" | "custom"
+        ) {
             farm.target_mode = "all_mobs".to_string();
+        }
+        if farm.target_mode == "players_only" {
+            farm.attack_players = true;
         }
         if !matches!(farm.priority.as_str(), "nearest" | "lowest_hp") {
             farm.priority = "nearest".to_string();
@@ -3160,8 +3177,11 @@ impl BotManager {
         self.log_global(
             "success",
             format!(
-                "Đã lưu cài đặt Farm Mob (Tầm: {:.1}m, Tốc độ: {:.1}/s, Mục tiêu: {}).",
-                farm.attack_range, farm.attacks_per_sec, farm.target_mode
+                "Đã lưu cài đặt Farm Mob (Tầm: {:.1}m, Tốc độ: {:.1}/s, Mục tiêu: {}, Đánh người chơi: {}).",
+                farm.attack_range,
+                farm.attacks_per_sec,
+                farm.target_mode,
+                if farm.attack_players { "BẬT" } else { "TẮT" }
             ),
         );
         self.emit_state();
@@ -3386,7 +3406,7 @@ impl BotManager {
                         id,
                         &username,
                         "success",
-                        "Đã BẬT Nuker — đi tới tọa độ và đào toàn bộ block xung quanh (trừ block dưới chân)!",
+                        "Đã BẬT Nuker — chỉ đào block phía trên mặt đất (bỏ qua block dưới đất), xong tự /autoclick block dưới chân và kiểm tra lại mỗi 5 phút!",
                     );
                     start_mine_nuker(
                         client,
@@ -3477,7 +3497,7 @@ impl BotManager {
                     &id,
                     &username,
                     "system",
-                    "Kích hoạt Nuker ngay: di chuyển tới tọa độ và đào tất cả block xung quanh trừ block dưới chân...",
+                    "Kích hoạt Nuker ngay: chỉ đào block phía trên mặt đất (không tính block dưới đất) rồi tự bật /autoclick block dưới chân...",
                 );
                 start_mine_nuker(client, Arc::clone(self), runner, session_id, None);
                 started += 1;
@@ -6455,14 +6475,14 @@ fn start_auto_pv_deposit_loop(
             let (can_run, next_poll) = {
                 let rt = rnr.inner.lock();
                 let next = match rt.phase.as_str() {
-                    "afk" | "online" => 10,
+                    "afk" | "online" | "standing" => 10,
                     "farming" | "mob_farming" | "boss_farming" | "nuker" => 4,
                     _ => 6,
                 };
                 let ok = !rt.dang_thuc_thi_vao_dao
                     && matches!(
                         rt.phase.as_str(),
-                        "farming" | "mob_farming" | "boss_farming" | "nuker" | "online" | "afk"
+                        "farming" | "mob_farming" | "boss_farming" | "nuker" | "online" | "afk" | "standing"
                     );
                 (ok, next)
             };
@@ -7152,7 +7172,7 @@ fn start_position_watchdog(bot: Client, manager: Arc<BotManager>, runner: Arc<Ac
                 && !within_drift_tol
                 && matches!(
                     phase.as_str(),
-                    "farming" | "nuker" | "afk" | "mob_farming"
+                    "farming" | "nuker" | "afk" | "mob_farming" | "standing"
                 )
             {
                 let since_off = *off_target_since.get_or_insert_with(Instant::now);
@@ -7226,7 +7246,7 @@ fn start_position_watchdog(bot: Client, manager: Arc<BotManager>, runner: Arc<Ac
                                     "farming" => {
                                         gui_autoclick_an_toan(&bot_clone, &mgr_clone, &rnr_clone, session_id).await;
                                     }
-                                    "afk" | "nuker" | "mob_farming" => {
+                                    "afk" | "nuker" | "mob_farming" | "standing" => {
                                         rnr_clone.set_phase(&prev_phase);
                                         mgr_clone.emit_state();
                                     }
@@ -7307,6 +7327,7 @@ fn start_position_watchdog(bot: Client, manager: Arc<BotManager>, runner: Arc<Ac
                 }
                 "farm" => phase == "mob_farming" && has_killaura_task,
                 "afk" => phase == "afk" && has_afk_task,
+                "stand" => phase == "standing",
                 _ => true,
             };
 
@@ -7384,6 +7405,23 @@ async fn execute_map_operation(
     if map_cfg.mode == "lobby" {
         stop_pathfinding_clean(&bot).await;
         runner.set_phase("online");
+        manager.emit_state();
+        start_anti_afk(bot, manager, runner, session_id);
+        return;
+    }
+    if map_cfg.mode == "stand" {
+        stop_pathfinding_clean(&bot).await;
+        runner.set_phase("standing");
+        let p = bot.position();
+        manager.log_acc(
+            &acc.id,
+            &acc.username,
+            "success",
+            format!(
+                "🧍 Đã đến vị trí map [{}] ({:.2}, {:.1}, {:.2}) — bot đứng im tại vị trí này.",
+                map_cfg.name, p.x, p.y, p.z
+            ),
+        );
         manager.emit_state();
         start_anti_afk(bot, manager, runner, session_id);
         return;
@@ -7682,7 +7720,7 @@ fn schedule_startup_daily_and_stats_once(
                     && rt.nuker_task.is_none()
                     && matches!(
                         rt.phase.as_str(),
-                        "farming" | "afk" | "online" | "mob_farming"
+                        "farming" | "afk" | "online" | "mob_farming" | "standing"
                     )
             };
             let gui_open = bot
@@ -10945,7 +10983,12 @@ async fn packet_mine_single_block(
 
     // Silent fallback (Azalea's StartMiningBlockEvent { force: true } ticks vanilla mine_progress
     // WITHOUT rotating the bot's head!) for proven mine blocks that didn't break via early StopDestroyBlock.
-    let mine_res = tokio::time::timeout(Duration::from_secs(3), bot.mine(bp)).await;
+    let slow_timeout = if poll_ms <= 500 {
+        Duration::from_millis(1300)
+    } else {
+        Duration::from_secs(3)
+    };
+    let mine_res = tokio::time::timeout(slow_timeout, bot.mine(bp)).await;
     if mine_res.is_err() {
         bot.ecs
             .lock()
@@ -11220,10 +11263,10 @@ fn has_nuker_blocks_refreshed(
             || (bp.y == foot_y && bp.x >= min_x && bp.x <= max_x && bp.z >= min_z && bp.z <= max_z)
     };
 
-    // Priority 1: Check EVERY block position ever broken in this mine (even if another sweep had
-    // temporary strikes) — the instant a mined block respawns, trigger Nuker immediately!
+    // Priority 1: Check EVERY block position ever broken in this mine above ground (`bp.y > foot_y`)
+    // — ignoring ground/underground blocks and protected foot blocks!
     for &bp in known_mine_positions {
-        if is_foot(bp) {
+        if bp.y <= foot_y || is_foot(bp) {
             continue;
         }
         if distance_eye_to_block_aabb(eye, bp) > range + 0.35 {
@@ -11236,13 +11279,13 @@ fn has_nuker_blocks_refreshed(
         }
     }
 
-    // Priority 2: Scan full 360° sphere around bot's live position
+    // Priority 2: Scan only exposed blocks above ground (`dy >= 0`, `bp.y > foot_y`)
     let r_ceil = (range + 1.0).ceil() as i32;
     for dx in -r_ceil..=r_ceil {
-        for dy in -r_ceil..=r_ceil {
+        for dy in 0..=r_ceil {
             for dz in -r_ceil..=r_ceil {
                 let bp = BlockPos::new(cx + dx, cy + dy, cz + dz);
-                if is_foot(bp) {
+                if bp.y <= foot_y || is_foot(bp) {
                     continue;
                 }
                 if distance_eye_to_block_aabb(eye, bp) > range {
@@ -11252,11 +11295,17 @@ fn has_nuker_blocks_refreshed(
                     && is_block_nuker_mineable(st, filter_mode, filter_list)
                 {
                     let bid = Box::<dyn azalea::block::BlockTrait>::from(st).id();
-                    if broken_block_ids.contains(bid) && !protected_blocks.contains(&bp) {
+                    if protected_blocks.contains(&bp) {
+                        continue;
+                    }
+                    if broken_block_ids.contains(bid) {
                         return true;
                     }
-                    if !protected_blocks.contains(&bp) && !protected_block_ids.contains(bid) {
-                        return true;
+                    if !protected_block_ids.contains(bid) {
+                        let (is_exposed, _) = best_exposed_face_for_block(&world_guard, eye, bp);
+                        if is_exposed {
+                            return true;
+                        }
                     }
                 }
             }
@@ -11346,11 +11395,6 @@ fn start_mine_nuker(
                 burst_stats.clear();
                 burst_disabled_ids.clear();
                 cache_for_coord = Some(nuker_coord);
-            } else if sweep_round > 1 {
-                // On every respawn sweep, reset temporary block-type protections so real mine
-                // blocks can never remain skipped across resets!
-                id_fail_positions.clear();
-                protected_block_ids.clear();
             }
 
             // Round 1: align tightly to `mine_position` (<= 0.45m) BEFORE breaking any blocks so
@@ -11480,16 +11524,14 @@ fn start_mine_nuker(
                 &acc.username,
                 "system",
                 format!(
-                    "💥 Nuker 360° [{}] lượt #{sweep_round} tại ({:.1}, {:.1}, {:.1}) — tầm {:.1}m, {} block/tick, giữ block dưới chân ({}, {}, {})...",
+                    "💥 Nuker [{}] lượt #{sweep_round} tại ({:.1}, {:.1}, {:.1}) — chỉ đào block trên mặt đất (Y > {}), tầm {:.1}m, {} block/tick...",
                     map_cfg.name,
                     start_pos.x,
                     start_pos.y,
                     start_pos.z,
-                    mine_init.nuker_range.clamp(1.5, 5.5),
-                    mine_init.nuker_max_blocks.clamp(1, 8),
-                    initial_foot.x,
                     initial_foot.y,
-                    initial_foot.z
+                    mine_init.nuker_range.clamp(1.5, 5.5),
+                    mine_init.nuker_max_blocks.clamp(1, 8)
                 ),
             );
 
@@ -11623,10 +11665,11 @@ fn start_mine_nuker(
                     let mut list = Vec::new();
                     let mut cooling = false;
                     for dx in -r_ceil..=r_ceil {
-                        for dy in -r_ceil..=r_ceil {
+                        for dy in 0..=r_ceil {
                             for dz in -r_ceil..=r_ceil {
                                 let bp = BlockPos::new(cx + dx, cy + dy, cz + dz);
-                                if is_under_feet(bp)
+                                if bp.y <= foot_y
+                                    || is_under_feet(bp)
                                     || sweep_unbreakable.contains(&bp)
                                     || pending_burst.iter().any(|(p, _, _, _)| *p == bp)
                                 {
@@ -11661,6 +11704,9 @@ fn start_mine_nuker(
                                 }
                                 let (is_exposed, face) =
                                     best_exposed_face_for_block(&world_guard, eye, bp);
+                                if !broken_block_ids.contains(bid) && !is_exposed {
+                                    continue;
+                                }
                                 list.push((bp, st, bid, dist, is_exposed, face));
                             }
                         }
@@ -11783,9 +11829,9 @@ fn start_mine_nuker(
                     let poll_ms: u64 = if is_proven {
                         850
                     } else if broken_block_ids.is_empty() {
-                        650
-                    } else {
                         450
+                    } else {
+                        350
                     };
                     let outcome = packet_mine_single_block(
                         &bot,
@@ -11861,7 +11907,7 @@ fn start_mine_nuker(
                                 if first_exposed && first_dist <= 3.8 {
                                     let fail_set = id_fail_positions.entry(first_bid).or_default();
                                     fail_set.insert(first_bp);
-                                    if fail_set.len() >= 3 {
+                                    if fail_set.len() >= 2 {
                                         protected_block_ids.insert(first_bid);
                                     }
                                 }
@@ -11948,10 +11994,10 @@ fn start_mine_nuker(
                 &acc.username,
                 "success",
                 if round_mined == 0 {
-                    "💥 Khu mine xung quanh đang trống block — tự động bật /autoclick block dưới chân chờ block spawn lại!".to_string()
+                    "💥 Không có block đào được phía trên mặt đất — tự động bật /autoclick block dưới chân!".to_string()
                 } else {
                     format!(
-                        "💥 Nuker 360° đã đào hết {round_mined} block xung quanh — tự động bật /autoclick block dưới chân!"
+                        "💥 Nuker đã đào hết {round_mined} block trên mặt đất — tự động bật /autoclick block dưới chân!"
                     )
                 },
             );
@@ -11980,21 +12026,22 @@ fn start_mine_nuker(
                 if is_direct_ac { 20 } else { 10 },
                 wait_vd,
             );
+            const NUKER_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
             mgr.log_acc(
                 &acc.id,
                 &acc.username,
                 "system",
                 format!(
-                    "⏳ Nuker [{}]: đang /autoclick block dưới chân — tự động tắt /autoclick và Nuker tiếp khi block quanh mine spawn lại.",
+                    "⏳ Nuker [{}]: đang /autoclick block dưới chân — cứ mỗi 5 phút sẽ kiểm tra và tự Nuker lại nếu có block phía trên mặt đất.",
                     cur_after_map.name
                 ),
             );
 
-            let wait_started = Instant::now();
+            let mut wait_started = Instant::now();
             // Brief settle window so /autoclick runs cleanly without rapid ON/OFF thrashing
             sleep(Duration::from_millis(1200)).await;
             loop {
-                sleep(Duration::from_millis(700)).await;
+                sleep(Duration::from_millis(1000)).await;
                 if !rnr.is_session_valid(&bot, session_id) {
                     return;
                 }
@@ -12008,13 +12055,9 @@ fn start_mine_nuker(
                     return;
                 }
 
-                let (warping_busy, last_reset_at, ac_currently_on) = {
+                let (warping_busy, ac_currently_on) = {
                     let rt = rnr.inner.lock();
-                    (
-                        rt.dang_thuc_thi_vao_dao,
-                        rt.last_mine_reset_at,
-                        rt.autoclick_sent,
-                    )
+                    (rt.dang_thuc_thi_vao_dao, rt.autoclick_sent)
                 };
                 let has_open_gui = bot
                     .get_component::<Inventory>()
@@ -12033,6 +12076,28 @@ fn start_mine_nuker(
                     burst_stats.clear();
                     burst_disabled_ids.clear();
                 }
+
+                // Self-healing: if server turned /autoclick OFF while waiting, re-enable /autoclick under feet!
+                if !ac_currently_on {
+                    sleep(Duration::from_millis(350)).await;
+                    if !rnr.is_session_valid(&bot, session_id) || rnr.inner.lock().dang_thuc_thi_vao_dao {
+                        continue;
+                    }
+                    gui_autoclick_an_toan(&bot, &mgr, &rnr, session_id).await;
+                    continue;
+                }
+
+                // Every 5 minutes, check if any mineable block exists ABOVE ground before pausing /autoclick.
+                if wait_started.elapsed() < NUKER_RECHECK_INTERVAL {
+                    continue;
+                }
+
+                let cur_p = bot.position();
+                let bot_bp = BlockPos::new(
+                    cur_p.x.floor() as i32,
+                    cur_p.y.floor() as i32,
+                    cur_p.z.floor() as i32,
+                );
                 let watch_bp = watch_coord.to_block_pos();
                 let watch_range = w_mine.nuker_range.clamp(1.5, 5.5);
                 let filter_list: Vec<String> = w_mine
@@ -12042,10 +12107,8 @@ fn start_mine_nuker(
                     .filter(|s| !s.is_empty())
                     .collect();
 
-                let mut refreshed = false;
-                if last_reset_at.is_some_and(|t| t > wait_started) {
-                    refreshed = true;
-                } else if is_chunk_loaded_at(&bot, watch_bp) {
+                let mut has_blocks = false;
+                if is_chunk_loaded_at(&bot, bot_bp) || is_chunk_loaded_at(&bot, watch_bp) {
                     if has_nuker_blocks_refreshed(
                         &bot,
                         watch_coord,
@@ -12058,7 +12121,6 @@ fn start_mine_nuker(
                         &sweep_unbreakable,
                         &protected_block_ids,
                     ) {
-                        // Brief confirmation to ignore transient single-tick flicker
                         sleep(Duration::from_millis(200)).await;
                         if rnr.is_session_valid(&bot, session_id)
                             && has_nuker_blocks_refreshed(
@@ -12074,25 +12136,21 @@ fn start_mine_nuker(
                                 &protected_block_ids,
                             )
                         {
-                            refreshed = true;
+                            has_blocks = true;
                         }
                     }
-                } else if wait_started.elapsed() >= Duration::from_secs(60) {
-                    refreshed = true;
                 }
 
-                if refreshed {
+                if has_blocks {
                     mgr.log_acc(
                         &acc.id,
                         &acc.username,
                         "system",
                         format!(
-                            "🔄 Nuker [{}]: phát hiện block quanh mine đã spawn lại — tự động tắt /autoclick và Nuker 360°!",
+                            "🔄 Nuker [{}]: đủ 5 phút và phát hiện có block trên mặt đất — tự động tắt /autoclick và Nuker!",
                             w_map.name
                         ),
                     );
-                    // Transition phase to "nuker" before disabling /autoclick so watchdog
-                    // never mistakes the transition window for a stalled farming phase.
                     rnr.set_phase("nuker");
                     apply_bot_power_profile(
                         &bot,
@@ -12105,29 +12163,17 @@ fn start_mine_nuker(
                     break;
                 }
 
-                // Self-healing: if server turned /autoclick OFF while waiting and mine blocks have
-                // NOT respawned yet, cleanly re-enable /autoclick on the block under feet right here!
-                if !ac_currently_on {
-                    sleep(Duration::from_millis(350)).await;
-                    if !rnr.is_session_valid(&bot, session_id) {
-                        return;
-                    }
-                    let still_not_refreshed = !has_nuker_blocks_refreshed(
-                        &bot,
-                        watch_coord,
-                        initial_foot,
-                        watch_range,
-                        &w_mine.nuker_filter_mode,
-                        &filter_list,
-                        &known_mine_positions,
-                        &broken_block_ids,
-                        &sweep_unbreakable,
-                        &protected_block_ids,
-                    );
-                    if still_not_refreshed {
-                        gui_autoclick_an_toan(&bot, &mgr, &rnr, session_id).await;
-                    }
-                }
+                // No mineable blocks above ground yet -> keep /autoclick running on block under feet and wait another 5 minutes!
+                mgr.log_acc(
+                    &acc.id,
+                    &acc.username,
+                    "system",
+                    format!(
+                        "⏳ Nuker [{}]: đã đủ 5 phút nhưng chưa có block trên mặt đất — tiếp tục /autoclick block dưới chân.",
+                        w_map.name
+                    ),
+                );
+                wait_started = Instant::now();
             }
         }
     });
@@ -12813,6 +12859,9 @@ struct NearbyEntity {
     hp: f32,
     is_monster: bool,
     is_dead: bool,
+    is_player: bool,
+    player_name: String,
+    in_tab_list: bool,
 }
 
 fn is_valid_farm_target(
@@ -12820,12 +12869,50 @@ fn is_valid_farm_target(
     bot_entity: azalea::ecs::entity::Entity,
     farm: &FarmSettings,
     custom_keywords: &[String],
+    own_usernames: &HashSet<String>,
 ) -> Option<(f64, f32)> {
     if ent.entity == bot_entity || ent.is_dead || ent.hp <= 0.0 {
         return None;
     }
 
     let kind_name = ent.kind.as_str();
+    let allow_players = farm.attack_players || farm.target_mode == "players_only";
+
+    if ent.is_player || kind_name == "player" {
+        if !allow_players {
+            return None;
+        }
+        // Filter out Citizens / server NPCs & fake entities not present in live TabList
+        if !ent.in_tab_list || ent.player_name.is_empty() {
+            return None;
+        }
+        if !ent
+            .player_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            return None;
+        }
+        let player_lc = ent.player_name.to_lowercase();
+        if farm.ignore_own_accounts && own_usernames.contains(&player_lc) {
+            return None;
+        }
+        if farm.target_mode == "custom" && !custom_keywords.is_empty() {
+            let matched = custom_keywords.iter().any(|kw| {
+                player_lc.contains(kw)
+                    || kw == "player"
+                    || (!ent.custom_name.is_empty() && ent.custom_name.contains(kw))
+            });
+            if !matched {
+                return None;
+            }
+        }
+        return Some((ent.dist, ent.hp));
+    }
+
+    if farm.target_mode == "players_only" {
+        return None;
+    }
 
     // Always exclude non-mob / NPC / utility entities
     if matches!(
@@ -12900,6 +12987,7 @@ fn safe_nearest_entities<F: azalea::ecs::query::QueryFilter>(
     let Some(my_pos) = ecs.get::<Position>(bot.entity).copied() else {
         return Vec::new();
     };
+    let tab_list = ecs.get::<azalea::local_player::TabList>(bot.entity).cloned();
     let mut q = ecs.query_filtered::<(
         azalea::ecs::entity::Entity,
         &azalea::world::InstanceName,
@@ -12909,11 +12997,13 @@ fn safe_nearest_entities<F: azalea::ecs::query::QueryFilter>(
         Option<&Health>,
         Option<&AbstractMonster>,
         Option<&Dead>,
+        Option<&EntityPlayer>,
+        Option<&azalea::player::GameProfileComponent>,
     ), F>();
     let mut found: Vec<NearbyEntity> = q
         .iter(&ecs)
-        .filter(|(_, wn, _, _, _, _, _, _)| **wn == my_world)
-        .map(|(entity, _, pos, kind_opt, cname_opt, hp_opt, mon_opt, dead_opt)| {
+        .filter(|(_, wn, _, _, _, _, _, _, _, _)| **wn == my_world)
+        .map(|(entity, _, pos, kind_opt, cname_opt, hp_opt, mon_opt, dead_opt, player_opt, gp_opt)| {
             let vpos: Vec3 = **pos;
             let dist = vpos.distance_to(*my_pos);
             let kind = kind_opt.map(|k| kind_path(k.0)).unwrap_or_default();
@@ -12921,6 +13011,15 @@ fn safe_nearest_entities<F: azalea::ecs::query::QueryFilter>(
                 .and_then(|c| c.0.as_ref().map(|t| strip_mc_colors(&t.to_string()).to_lowercase()))
                 .unwrap_or_default();
             let hp = hp_opt.map(|h| h.0).unwrap_or(1.0);
+            let is_player = player_opt.is_some() || kind == "player";
+            let player_name = gp_opt
+                .map(|gp| gp.name.trim().to_string())
+                .unwrap_or_default();
+            let in_tab_list = gp_opt.is_some_and(|gp| {
+                tab_list
+                    .as_ref()
+                    .is_some_and(|tl| tl.contains_key(&gp.uuid))
+            });
             NearbyEntity {
                 entity,
                 pos: vpos,
@@ -12930,6 +13029,9 @@ fn safe_nearest_entities<F: azalea::ecs::query::QueryFilter>(
                 hp,
                 is_monster: mon_opt.is_some(),
                 is_dead: dead_opt.is_some(),
+                is_player,
+                player_name,
+                in_tab_list,
             }
         })
         .collect();
@@ -13120,12 +13222,32 @@ fn start_farm_killaura(
                 Vec::new()
             };
 
-            let living_entities = safe_nearest_entities::<(
-                With<AbstractLiving>,
-                Without<EntityPlayer>,
-                Without<ArmorStand>,
-                Without<Dead>,
-            )>(&bot);
+            let allow_players = farm.attack_players || farm.target_mode == "players_only";
+            let own_usernames: HashSet<String> = if allow_players && farm.ignore_own_accounts {
+                mgr.store
+                    .lock()
+                    .accounts
+                    .iter()
+                    .map(|a| a.username.trim().to_lowercase())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+
+            let living_entities = if allow_players {
+                safe_nearest_entities::<(
+                    With<AbstractLiving>,
+                    Without<ArmorStand>,
+                    Without<Dead>,
+                )>(&bot)
+            } else {
+                safe_nearest_entities::<(
+                    With<AbstractLiving>,
+                    Without<EntityPlayer>,
+                    Without<ArmorStand>,
+                    Without<Dead>,
+                )>(&bot)
+            };
 
             let mut in_range: Vec<(NearbyEntity, f64, f32)> = Vec::new();
             let mut nearest_chase: Option<(NearbyEntity, f64)> = None;
@@ -13133,8 +13255,13 @@ fn start_farm_killaura(
             let skill_scan_range = farm.skill_range.clamp(2.0, 32.0).max(farm.attack_range);
 
             for ent in living_entities {
-                let Some((dist, hp)) = is_valid_farm_target(&ent, bot.entity, &farm, &custom_keywords)
-                else {
+                let Some((dist, hp)) = is_valid_farm_target(
+                    &ent,
+                    bot.entity,
+                    &farm,
+                    &custom_keywords,
+                    &own_usernames,
+                ) else {
                     continue;
                 };
                 if farm.auto_skill
