@@ -16706,7 +16706,7 @@ async fn run_noel_dungeon_flow(
                         kind_path(s.kind()),
                         collect_stack_text_lines(s).join("|")
                     );
-                    return cur_c != prev_c && !is_glass_pane_stack(s);
+                    return cur_c != before_confirm_item && !is_glass_pane_stack(s);
                 }
                 false
             });
