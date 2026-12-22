@@ -988,7 +988,10 @@ impl ManagerStore {
 pub struct BossFarmStartReq {
     #[serde(default)]
     pub ids: Vec<String>,
-    pub map_id: String, // "map8" | "map9" | "map10"
+    #[serde(default)]
+    pub map_id: String, // "map6" | "map7" | "map8" | "map9" | "map10"
+    #[serde(default)]
+    pub map_ids: Vec<String>, // multi-boss rotation list in user-selected order
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1188,6 +1191,42 @@ fn boss_farm_route_for_map(map_id: &str) -> Option<BossFarmRoute> {
     }
 }
 
+fn resolve_boss_farm_routes(map_ids: &[String], fallback_map_id: &str) -> Vec<BossFarmRoute> {
+    let mut routes: Vec<BossFarmRoute> = Vec::new();
+    for raw in map_ids {
+        if let Some(route) = boss_farm_route_for_map(raw)
+            && !routes.iter().any(|r| r.boss_map_id == route.boss_map_id)
+        {
+            routes.push(route);
+        }
+    }
+    if routes.is_empty()
+        && !fallback_map_id.trim().is_empty()
+        && let Some(route) = boss_farm_route_for_map(fallback_map_id)
+    {
+        routes.push(route);
+    }
+    routes
+}
+
+fn resolve_saved_boss_farm_state(
+    active_map: Option<&str>,
+    queue: &[String],
+) -> Option<(Vec<BossFarmRoute>, usize)> {
+    let fallback = active_map.unwrap_or("");
+    let routes = resolve_boss_farm_routes(queue, fallback);
+    if routes.is_empty() {
+        return None;
+    }
+    let start_idx = active_map
+        .and_then(|cur| {
+            let norm = cur.trim().to_lowercase();
+            routes.iter().position(|r| r.boss_map_id == norm)
+        })
+        .unwrap_or(0);
+    Some((routes, start_idx))
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Vec3Dto {
     pub x: f64,
@@ -1229,6 +1268,7 @@ pub struct AccountStatusDto {
     pub killaura_active: bool,
     pub farm_weapon: Option<String>,
     pub boss_farm_map: Option<String>,
+    pub boss_farm_maps: Vec<String>,
     pub dungeon_map: Option<String>,
     pub dungeon_stage: Option<u8>,
     pub dungeon_stage_text: Option<String>,
@@ -1612,6 +1652,7 @@ struct AccountRuntimeInner {
     afk_points: u32,
     farm_weapon: Option<String>,
     boss_farm_map: Option<String>,
+    boss_farm_queue: Vec<String>,
     dungeon_map: Option<String>,
     dungeon_stage: Option<u8>,
     dungeon_stage_text: Option<String>,
@@ -1690,6 +1731,7 @@ impl Default for AccountRuntimeInner {
             afk_points: 0,
             farm_weapon: None,
             boss_farm_map: None,
+            boss_farm_queue: Vec::new(),
             dungeon_map: None,
             dungeon_stage: None,
             dungeon_stage_text: None,
@@ -1907,6 +1949,7 @@ impl AccountRunner {
             h.abort();
         }
         rt.boss_farm_map = None;
+        rt.boss_farm_queue.clear();
         rt.dungeon_map = None;
         rt.dungeon_stage = None;
         rt.dungeon_stage_text = None;
@@ -1946,6 +1989,7 @@ impl AccountRunner {
         rt.startup_daily_scheduled = false;
         rt.manual_idle = false;
         rt.boss_farm_map = None;
+        rt.boss_farm_queue.clear();
         rt.dungeon_map = None;
         rt.dungeon_stage = None;
         rt.dungeon_stage_text = None;
@@ -2401,16 +2445,18 @@ impl BotManager {
                 }
             }
 
-            let (dungeon_map, dungeon_stage, dungeon_stage_text) = if let Some(r) = runner {
-                let rt = r.inner.lock();
-                (
-                    rt.dungeon_map.clone(),
-                    rt.dungeon_stage,
-                    rt.dungeon_stage_text.clone(),
-                )
-            } else {
-                (None, None, None)
-            };
+            let (boss_farm_maps, dungeon_map, dungeon_stage, dungeon_stage_text) =
+                if let Some(r) = runner {
+                    let rt = r.inner.lock();
+                    (
+                        rt.boss_farm_queue.clone(),
+                        rt.dungeon_map.clone(),
+                        rt.dungeon_stage,
+                        rt.dungeon_stage_text.clone(),
+                    )
+                } else {
+                    (Vec::new(), None, None, None)
+                };
 
             if running {
                 counts.running += 1;
@@ -2458,6 +2504,7 @@ impl BotManager {
                 killaura_active,
                 farm_weapon,
                 boss_farm_map,
+                boss_farm_maps,
                 dungeon_map,
                 dungeon_stage,
                 dungeon_stage_text,
@@ -3757,9 +3804,10 @@ impl BotManager {
         self: &Arc<Self>,
         req: BossFarmStartReq,
     ) -> Result<usize, String> {
-        let Some(route) = boss_farm_route_for_map(&req.map_id) else {
+        let routes = resolve_boss_farm_routes(&req.map_ids, &req.map_id);
+        if routes.is_empty() {
             return Err("Chỉ hỗ trợ Farm Boss cho Map 6, Map 7, Map 8, Map 9 hoặc Map 10.".to_string());
-        };
+        }
 
         let target_ids: Vec<String> = if req.ids.is_empty() {
             let store = self.store.lock();
@@ -3768,34 +3816,55 @@ impl BotManager {
             req.ids
         };
 
+        let route_summary = routes
+            .iter()
+            .map(|r| r.boss_map_id.to_uppercase())
+            .collect::<Vec<_>>()
+            .join(" → ");
+
         let mut started = 0usize;
         for id in target_ids {
             let Ok((client, runner, session_id, username)) = self.active_client(&id) else {
                 continue;
             };
             started += 1;
-            self.log_acc(
-                &id,
-                &username,
-                "system",
-                format!(
-                    "👹 Bắt đầu Farm {} — tự động warp {} → đi ngược cổng ({:.1}, {:.0}, {:.1}) → đứng farm tại ({:.2}, {:.0}, {:.2})!",
-                    route.boss_map_label,
-                    route.warp_map_id.to_uppercase(),
-                    route.portal_coord.x,
-                    route.portal_coord.y,
-                    route.portal_coord.z,
-                    route.boss_anchor.x,
-                    route.boss_anchor.y,
-                    route.boss_anchor.z,
-                ),
-            );
+            if routes.len() > 1 {
+                self.log_acc(
+                    &id,
+                    &username,
+                    "system",
+                    format!(
+                        "👹 Bắt đầu Farm nhiều Boss xoay vòng liên tục ({} map): {} → lặp lại!",
+                        routes.len(),
+                        route_summary
+                    ),
+                );
+            } else {
+                let route = routes[0];
+                self.log_acc(
+                    &id,
+                    &username,
+                    "system",
+                    format!(
+                        "👹 Bắt đầu Farm {} — tự động warp {} → đi ngược cổng ({:.1}, {:.0}, {:.1}) → đứng farm tại ({:.2}, {:.0}, {:.2})!",
+                        route.boss_map_label,
+                        route.warp_map_id.to_uppercase(),
+                        route.portal_coord.x,
+                        route.portal_coord.y,
+                        route.portal_coord.z,
+                        route.boss_anchor.x,
+                        route.boss_anchor.y,
+                        route.boss_anchor.z,
+                    ),
+                );
+            }
             spawn_boss_farm_task(
                 client,
                 Arc::clone(self),
                 runner,
                 session_id,
-                route,
+                routes.clone(),
+                0,
             );
         }
 
@@ -3821,7 +3890,9 @@ impl BotManager {
             };
             let is_boss = {
                 let rt = runner.inner.lock();
-                rt.boss_farm_map.is_some() || rt.phase == "boss_farming"
+                rt.boss_farm_map.is_some()
+                    || !rt.boss_farm_queue.is_empty()
+                    || rt.phase == "boss_farming"
             };
             if !is_boss {
                 continue;
@@ -3830,6 +3901,7 @@ impl BotManager {
             {
                 let mut rt = runner.inner.lock();
                 rt.boss_farm_map = None;
+                rt.boss_farm_queue.clear();
                 rt.phase = "online".to_string();
                 rt.manual_idle = true;
             }
@@ -6480,15 +6552,18 @@ fn execute_dungeon_ascend_move(mut ctx: azalea::pathfinder::moves::ExecuteCtx) {
 }
 
 fn dungeon_move_is_reached(ctx: azalea::pathfinder::moves::IsReachedCtx) -> bool {
+    let pos = ctx.position;
+    let target = ctx.target;
+    let on_ground = ctx.physics.on_ground();
     if azalea::pathfinder::moves::default_is_reached(ctx) {
         return true;
     }
-    let tc = ctx.target.center();
-    let horiz = ((ctx.position.x - tc.x).powi(2) + (ctx.position.z - tc.z).powi(2)).sqrt();
+    let tc = target.center();
+    let horiz = ((pos.x - tc.x).powi(2) + (pos.z - tc.z).powi(2)).sqrt();
     horiz <= 0.55
-        && ctx.position.y >= ctx.target.y as f64 - 0.55
-        && ctx.position.y <= ctx.target.y as f64 + 0.70
-        && ctx.physics.on_ground()
+        && pos.y >= target.y as f64 - 0.55
+        && pos.y <= target.y as f64 + 0.70
+        && on_ground
 }
 
 /// Dungeon Noel successor function:
@@ -8523,12 +8598,16 @@ fn trigger_death_recovery(
         return;
     }
 
-    let (should_recover, sid, resume_boss_map) = {
+    let (should_recover, sid, resume_boss_state) = {
         let mut rt = runner.inner.lock();
         let ok = rt
             .last_death_recovery_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(12));
-        let boss_map_saved = rt.boss_farm_map.clone();
+        let boss_state_saved = if rt.boss_farm_map.is_some() || !rt.boss_farm_queue.is_empty() {
+            Some((rt.boss_farm_map.clone(), rt.boss_farm_queue.clone()))
+        } else {
+            None
+        };
         if ok {
             let now = Instant::now();
             rt.last_death_recovery_at = Some(now);
@@ -8556,7 +8635,7 @@ fn trigger_death_recovery(
             }
             rt.afk_entered_at = None;
         }
-        (ok, rt.session_id, boss_map_saved)
+        (ok, rt.session_id, boss_state_saved)
     };
 
     if !should_recover {
@@ -8661,8 +8740,9 @@ fn trigger_death_recovery(
                 rt.dang_thuc_thi_vao_dao = false;
             }
         }
-        if let Some(boss_id) = resume_boss_map
-            && let Some(route) = boss_farm_route_for_map(&boss_id)
+        if let Some((boss_id_opt, boss_queue)) = resume_boss_state
+            && let Some((routes, start_idx)) =
+                resolve_saved_boss_farm_state(boss_id_opt.as_deref(), &boss_queue)
         {
             let lobby_cmd = {
                 let s = manager.get_settings().lobby_command;
@@ -8675,7 +8755,7 @@ fn trigger_death_recovery(
             bot.chat(lobby_cmd);
             sleep(Duration::from_secs(6)).await;
             if wait_until_logged_in(&bot, &runner, sid, Duration::from_secs(15)).await {
-                spawn_boss_farm_task(bot, manager, runner, sid, route);
+                spawn_boss_farm_task(bot, manager, runner, sid, routes, start_idx);
             }
             return;
         }
@@ -10657,7 +10737,7 @@ async fn return_bot_after_collect(
     manager: Arc<BotManager>,
     runner: Arc<AccountRunner>,
     session_id: u64,
-    saved_boss_map: Option<String>,
+    saved_boss_map: Option<(Option<String>, Vec<String>)>,
     collect_pos: Option<Coord>,
 ) {
     if !runner.is_session_valid(&bot, session_id) {
@@ -10682,8 +10762,9 @@ async fn return_bot_after_collect(
     let in_afk_zone_now = |p: Vec3| p.distance_to(collect_vec) < 350.0 || p.x > 4000.0;
 
     // Case 1: Account was running Farm Boss before collecting -> exit AFK via /spawn and resume Boss Farm!
-    if let Some(boss_id) = saved_boss_map
-        && let Some(route) = boss_farm_route_for_map(&boss_id)
+    if let Some((boss_id_opt, boss_queue)) = saved_boss_map
+        && let Some((routes, start_idx)) =
+            resolve_saved_boss_farm_state(boss_id_opt.as_deref(), &boss_queue)
     {
         if in_afk_zone_now(bot.position()) {
             for _ in 0..2 {
@@ -10712,13 +10793,18 @@ async fn return_bot_after_collect(
                 rt.dang_thuc_thi_vao_dao = false;
             }
         }
+        let resume_label = routes
+            .iter()
+            .map(|r| r.boss_map_id.to_uppercase())
+            .collect::<Vec<_>>()
+            .join(" → ");
         manager.log_acc(
             &acc.id,
             &acc.username,
             "system",
-            format!("Gom đồ xong — tự động quay lại Farm Boss {}...", boss_id.to_uppercase()),
+            format!("Gom đồ xong — tự động quay lại Farm Boss {resume_label}..."),
         );
-        spawn_boss_farm_task(bot, manager, runner, session_id, route);
+        spawn_boss_farm_task(bot, manager, runner, session_id, routes, start_idx);
         return;
     }
 
@@ -10870,7 +10956,13 @@ async fn gom_do_account(
             h.abort();
         }
         let prev_ac = rt.autoclick_sent && !rt.autoclick_need_block;
-        let prev_boss = rt.boss_farm_map.take();
+        let prev_boss_map = rt.boss_farm_map.take();
+        let prev_boss_queue = std::mem::take(&mut rt.boss_farm_queue);
+        let prev_boss = if prev_boss_map.is_some() || !prev_boss_queue.is_empty() {
+            Some((prev_boss_map, prev_boss_queue))
+        } else {
+            None
+        };
         rt.afk_entered_at = None;
         rt.watching_autoclick_chat = false;
         rt.dang_thuc_thi_vao_dao = true;
@@ -14472,8 +14564,16 @@ fn spawn_boss_farm_task(
     manager: Arc<BotManager>,
     runner: Arc<AccountRunner>,
     session_id: u64,
-    route: BossFarmRoute,
+    routes: Vec<BossFarmRoute>,
+    start_idx: usize,
 ) {
+    if routes.is_empty() {
+        return;
+    }
+    let start_idx = start_idx % routes.len();
+    let initial_route = routes[start_idx];
+    let queue_ids: Vec<String> = routes.iter().map(|r| r.boss_map_id.to_string()).collect();
+
     runner.cancel_active_task();
     runner.task_cancelled.store(false, Ordering::SeqCst);
     {
@@ -14482,7 +14582,8 @@ fn spawn_boss_farm_task(
             return;
         }
         rt.manual_idle = false;
-        rt.boss_farm_map = Some(route.boss_map_id.to_string());
+        rt.boss_farm_map = Some(initial_route.boss_map_id.to_string());
+        rt.boss_farm_queue = queue_ids;
         rt.phase = "boss_farming".to_string();
     }
     manager.emit_state();
@@ -14493,7 +14594,7 @@ fn spawn_boss_farm_task(
     let mgr = Arc::clone(&manager);
     let rnr = Arc::clone(&runner);
     let handle = tokio::spawn(async move {
-        run_boss_farm_flow(bot, mgr, rnr, session_id, route).await;
+        run_boss_farm_flow(bot, mgr, rnr, session_id, routes, start_idx).await;
     });
 
     let mut rt = runner.inner.lock();
@@ -15913,389 +16014,522 @@ async fn run_boss_farm_flow(
     manager: Arc<BotManager>,
     runner: Arc<AccountRunner>,
     session_id: u64,
-    route: BossFarmRoute,
+    routes: Vec<BossFarmRoute>,
+    start_idx: usize,
 ) {
+    if routes.is_empty() {
+        return;
+    }
     let Some(acc) = manager.get_account(&runner.account_id) else {
         return;
     };
     let acc_id = acc.id.clone();
     let username = acc.username.clone();
-    let anchor_vec = route.boss_anchor.to_vec3();
+    let is_multi = routes.len() > 1;
+    let mut route_idx = start_idx % routes.len();
+    let mut rotated_from_prev = false;
+    let mut lap_engaged_any = false;
+    let mut lap_steps = 0usize;
+    let mut consecutive_entry_failures = 0usize;
 
-    // Look up warp_slot dynamically from store so custom slot edits still work
-    let warp_slot = {
-        let store = manager.store.lock();
-        store
-            .maps
-            .iter()
-            .find(|m| m.id == route.warp_map_id)
-            .map(|m| m.warp_slot)
-            .unwrap_or(route.default_warp_slot)
-    };
-
-    // STEP 1 & 2: Warp to next map (9/10/11) and walk back through reverse portal unless already at boss arena
-    let already_at_arena = bot.position().distance_to(anchor_vec) <= 45.0;
-    if already_at_arena {
-        manager.log_acc(
-            &acc_id,
-            &username,
-            "system",
-            format!(
-                "👹 Bot đã ở gần khu {} — đi thẳng tới tọa độ đứng farm ({:.2}, {:.0}, {:.2}).",
-                route.boss_map_label, route.boss_anchor.x, route.boss_anchor.y, route.boss_anchor.z
-            ),
-        );
-    } else {
-        let warp_label = route.warp_map_id.to_uppercase();
-        let warped = warp_to_map_slot_direct(
-            &bot,
-            &manager,
-            &runner,
-            session_id,
-            warp_slot,
-            &warp_label,
-            &acc_id,
-            &username,
-        )
-        .await;
-        if !warped || !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
-            if runner.is_session_valid(&bot, session_id) {
-                manager.log_acc(
-                    &acc_id,
-                    &username,
-                    "error",
-                    format!("👹 Không warp được sang {warp_label} để vào {}.", route.boss_map_label),
-                );
-                let mut rt = runner.inner.lock();
-                if rt.session_id == session_id {
-                    rt.boss_farm_map = None;
-                    rt.phase = "online".to_string();
-                    rt.active_task_handle = None;
-                }
-                drop(rt);
-                manager.emit_state();
-            }
-            return;
+    'rotation: loop {
+        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+            break 'rotation;
         }
 
-        let portal_label = format!("cổng ngược từ {warp_label} về {}", route.boss_map_label);
-        let entered_portal = walk_into_portal_and_wait_teleport(
-            &bot,
-            &manager,
-            &runner,
-            session_id,
-            route.portal_coord,
-            route.boss_anchor,
-            &portal_label,
-            &acc_id,
-            &username,
-            true,
-        )
-        .await;
-        if !entered_portal || !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled()
+        let route = routes[route_idx];
+        let next_idx = (route_idx + 1) % routes.len();
+        let next_route = routes[next_idx];
+        let anchor_vec = route.boss_anchor.to_vec3();
+
         {
-            if runner.is_session_valid(&bot, session_id) {
-                manager.log_acc(
-                    &acc_id,
-                    &username,
-                    "error",
-                    format!("👹 Chưa đi qua được {portal_label} — đã dừng Farm Boss."),
-                );
-                let mut rt = runner.inner.lock();
-                if rt.session_id == session_id {
-                    rt.boss_farm_map = None;
-                    rt.phase = "online".to_string();
-                    rt.active_task_handle = None;
-                }
-                drop(rt);
-                manager.emit_state();
+            let mut rt = runner.inner.lock();
+            if rt.session_id == session_id {
+                rt.boss_farm_map = Some(route.boss_map_id.to_string());
             }
-            return;
         }
-    }
+        manager.emit_state();
 
-    // STEP 2.2: Equip required helmet (e.g. Scuba Helmet for Map 6, Hazmat Helmet for Map 7)
-    if let Some(helmet_name) = route.required_helmet {
-        let _ = equip_helmet_by_name(
-            &bot,
-            &manager,
-            &runner,
-            session_id,
-            helmet_name,
-            &acc_id,
-            &username,
-        )
-        .await;
-        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
-            return;
-        }
-    }
-
-    // STEP 2.5: Optional ladder climb waypoint (Map 7 – Acid)
-    if !already_at_arena
-        && let (Some(pre_climb), Some(climb_top)) =
-            (route.pre_climb_coord, route.climb_target_coord)
-    {
-        manager.log_acc(
-            &acc_id,
-            &username,
-            "system",
-            format!(
-                "👹 Đang đi tới chân thang ({:.2}, {:.0}, {:.2}) và leo lên ({:.1}, {:.0}, {:.1})...",
-                pre_climb.x, pre_climb.y, pre_climb.z, climb_top.x, climb_top.y, climb_top.z
-            ),
-        );
-        let _ = climb_ladder_to_coord(
-            &bot,
-            &manager,
-            &runner,
-            session_id,
-            pre_climb,
-            climb_top,
-            route.boss_anchor,
-            &acc_id,
-            &username,
-            route.boss_map_label,
-        )
-        .await;
-        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
-            return;
-        }
-        sleep(Duration::from_millis(350)).await;
-    }
-
-    // STEP 3: Walk / swim to exact Boss Farm anchor coordinate
-    manager.log_acc(
-        &acc_id,
-        &username,
-        "system",
-        format!(
-            "👹 Đang di chuyển tới tọa độ {} ({:.2}, {:.1}, {:.2})...",
-            route.boss_map_label, route.boss_anchor.x, route.boss_anchor.y, route.boss_anchor.z
-        ),
-    );
-    let arrived_anchor = if route.underwater {
-        navigate_to_water_target(
-            &bot,
-            &manager,
-            &runner,
-            session_id,
-            route.boss_anchor,
-            1.4,
-            route.boss_map_label,
-            true,
-            true,
-        )
-        .await
-    } else {
-        navigate_to_coord(
-            &bot,
-            &manager,
-            &runner,
-            session_id,
-            route.boss_anchor,
-            1.1,
-            route.boss_map_label,
-        )
-        .await
-    };
-    if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
-        return;
-    }
-    if arrived_anchor {
-        manager.log_acc(
-            &acc_id,
-            &username,
-            "success",
-            format!(
-                "👹 Đã tới tọa độ {} ({:.2}, {:.1}, {:.2}) — bắt đầu quét & đánh Boss liên tục!",
-                route.boss_map_label, route.boss_anchor.x, route.boss_anchor.y, route.boss_anchor.z
-            ),
-        );
-    } else {
-        manager.log_acc(
-            &acc_id,
-            &username,
-            "warn",
-            format!(
-                "👹 Đang ở gần khu {} (cách {:.1}m) — bắt đầu quét Boss xung quanh!",
-                route.boss_map_label,
-                bot.position().distance_to(anchor_vec)
-            ),
-        );
-    }
-
-    // STEP 4: Continuous Boss Scan, Attack (no movement if already in range!),
-    // hologram "Sẵn sàng" detection -> jump to spawn Boss (with 2-minute fallback),
-    // and Return-to-Anchor loop
-    let mut last_equip_check = Instant::now() - Duration::from_secs(10);
-    let mut last_attack_at = Instant::now() - Duration::from_secs(10);
-    let mut last_chase_at = Instant::now() - Duration::from_secs(10);
-    let mut last_skill_at = Instant::now() - Duration::from_secs(120);
-    let mut last_summon_jump_at = Instant::now() - Duration::from_secs(10);
-    let mut last_fallback_jump_at = Instant::now();
-    let mut last_countdown_log_at = Instant::now() - Duration::from_secs(60);
-    let mut last_mob_seen_at = Instant::now();
-    let mut chasing = false;
-    let mut engaged_boss = false;
-    let mut loop_delay = Duration::from_millis(120);
-
-    loop {
-        sleep(loop_delay).await;
-        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
-            break;
+        if rotated_from_prev && is_multi {
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "system",
+                format!(
+                    "👹 Xoay vòng Boss ({}/{}) — chuyển sang {}...",
+                    route_idx + 1,
+                    routes.len(),
+                    route.boss_map_label
+                ),
+            );
         }
 
-        // Pause gently while Auto Cất PV or another GUI container is open
-        let has_open_gui = bot
-            .get_component::<Inventory>()
-            .is_some_and(|inv| inv.id != 0);
-        if has_open_gui {
-            loop_delay = Duration::from_millis(350);
-            continue;
-        }
+        // Look up warp_slot dynamically from store so custom slot edits still work
+        let warp_slot = {
+            let store = manager.store.lock();
+            store
+                .maps
+                .iter()
+                .find(|m| m.id == route.warp_map_id)
+                .map(|m| m.warp_slot)
+                .unwrap_or(route.default_warp_slot)
+        };
 
-        let farm = manager.get_settings().farm;
-
-        // Periodically equip strongest weapon
-        if farm.auto_equip_weapon && last_equip_check.elapsed() >= Duration::from_millis(4500) {
-            last_equip_check = Instant::now();
-            if let Some(wname) = equip_strongest_weapon(&bot).await {
-                let changed = {
-                    let mut rt = runner.inner.lock();
-                    if rt.farm_weapon.as_deref() != Some(wname.as_str()) {
-                        rt.farm_weapon = Some(wname.clone());
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if changed {
+        // STEP 1 & 2: Warp to next map (7/8/9/10/11) and walk back through reverse portal unless already at boss arena on initial start
+        let already_at_arena =
+            !rotated_from_prev && bot.position().distance_to(anchor_vec) <= 45.0;
+        if already_at_arena {
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "system",
+                format!(
+                    "👹 Bot đã ở gần khu {} — đi thẳng tới tọa độ đứng farm ({:.2}, {:.0}, {:.2}).",
+                    route.boss_map_label,
+                    route.boss_anchor.x,
+                    route.boss_anchor.y,
+                    route.boss_anchor.z
+                ),
+            );
+        } else {
+            let warp_label = route.warp_map_id.to_uppercase();
+            let warped = warp_to_map_slot_direct(
+                &bot,
+                &manager,
+                &runner,
+                session_id,
+                warp_slot,
+                &warp_label,
+                &acc_id,
+                &username,
+            )
+            .await;
+            if !warped || !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                    break 'rotation;
+                }
+                if !is_multi {
                     manager.log_acc(
                         &acc_id,
                         &username,
-                        "system",
-                        format!("👹 Farm Boss: đã trang bị vũ khí mạnh nhất [{wname}]."),
+                        "error",
+                        format!(
+                            "👹 Không warp được sang {warp_label} để vào {}.",
+                            route.boss_map_label
+                        ),
                     );
-                    manager.emit_state();
+                    break 'rotation;
                 }
+                consecutive_entry_failures += 1;
+                manager.log_acc(
+                    &acc_id,
+                    &username,
+                    "warn",
+                    format!(
+                        "⚠️ Không warp được sang {warp_label} để vào {} — tạm bỏ qua sang {}!",
+                        route.boss_map_label, next_route.boss_map_label
+                    ),
+                );
+                let pause_ticks = if consecutive_entry_failures >= routes.len() {
+                    consecutive_entry_failures = 0;
+                    40 // 10s cooldown when all maps fail consecutively
+                } else {
+                    10 // 2.5s brief pause
+                };
+                for _ in 0..pause_ticks {
+                    sleep(Duration::from_millis(250)).await;
+                    if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                        break 'rotation;
+                    }
+                }
+                lap_steps += 1;
+                if lap_steps >= routes.len() {
+                    lap_steps = 0;
+                    lap_engaged_any = false;
+                }
+                route_idx = next_idx;
+                rotated_from_prev = true;
+                continue 'rotation;
+            }
+
+            let portal_label = format!("cổng ngược từ {warp_label} về {}", route.boss_map_label);
+            let entered_portal = walk_into_portal_and_wait_teleport(
+                &bot,
+                &manager,
+                &runner,
+                session_id,
+                route.portal_coord,
+                route.boss_anchor,
+                &portal_label,
+                &acc_id,
+                &username,
+                true,
+            )
+            .await;
+            if !entered_portal
+                || !runner.is_session_valid(&bot, session_id)
+                || runner.is_task_cancelled()
+            {
+                if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                    break 'rotation;
+                }
+                if !is_multi {
+                    manager.log_acc(
+                        &acc_id,
+                        &username,
+                        "error",
+                        format!("👹 Chưa đi qua được {portal_label} — đã dừng Farm Boss."),
+                    );
+                    break 'rotation;
+                }
+                consecutive_entry_failures += 1;
+                manager.log_acc(
+                    &acc_id,
+                    &username,
+                    "warn",
+                    format!(
+                        "⚠️ Chưa đi qua được {portal_label} — tạm chuyển sang {}!",
+                        next_route.boss_map_label
+                    ),
+                );
+                let pause_ticks = if consecutive_entry_failures >= routes.len() {
+                    consecutive_entry_failures = 0;
+                    40
+                } else {
+                    10
+                };
+                for _ in 0..pause_ticks {
+                    sleep(Duration::from_millis(250)).await;
+                    if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                        break 'rotation;
+                    }
+                }
+                lap_steps += 1;
+                if lap_steps >= routes.len() {
+                    lap_steps = 0;
+                    lap_engaged_any = false;
+                }
+                route_idx = next_idx;
+                rotated_from_prev = true;
+                continue 'rotation;
             }
         }
 
-        let living = safe_nearest_entities::<(
-            With<AbstractLiving>,
-            Without<EntityPlayer>,
-            Without<ArmorStand>,
-            Without<Dead>,
-        )>(&bot);
+        consecutive_entry_failures = 0;
 
-        let mut in_range: Vec<NearbyEntity> = Vec::new();
-        let mut out_of_range: Vec<NearbyEntity> = Vec::new();
-        let mut nearest_skill: Option<NearbyEntity> = None;
-        let skill_scan_range = farm.skill_range.clamp(2.0, 32.0).max(farm.attack_range);
+        // STEP 2.2: Equip required helmet (e.g. Scuba Helmet for Map 6, Hazmat Helmet for Map 7)
+        if let Some(helmet_name) = route.required_helmet {
+            let _ = equip_helmet_by_name(
+                &bot,
+                &manager,
+                &runner,
+                session_id,
+                helmet_name,
+                &acc_id,
+                &username,
+            )
+            .await;
+            if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                break 'rotation;
+            }
+        }
 
-        for ent in living {
-            if !is_valid_boss_arena_entity(&ent, bot.entity, anchor_vec) {
+        // STEP 2.5: Optional ladder climb waypoint (Map 7 – Acid)
+        if !already_at_arena
+            && let (Some(pre_climb), Some(climb_top)) =
+                (route.pre_climb_coord, route.climb_target_coord)
+        {
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "system",
+                format!(
+                    "👹 Đang đi tới chân thang ({:.2}, {:.0}, {:.2}) và leo lên ({:.1}, {:.0}, {:.1})...",
+                    pre_climb.x, pre_climb.y, pre_climb.z, climb_top.x, climb_top.y, climb_top.z
+                ),
+            );
+            let _ = climb_ladder_to_coord(
+                &bot,
+                &manager,
+                &runner,
+                session_id,
+                pre_climb,
+                climb_top,
+                route.boss_anchor,
+                &acc_id,
+                &username,
+                route.boss_map_label,
+            )
+            .await;
+            if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                break 'rotation;
+            }
+            sleep(Duration::from_millis(350)).await;
+        }
+
+        // STEP 3: Walk / swim to exact Boss Farm anchor coordinate
+        manager.log_acc(
+            &acc_id,
+            &username,
+            "system",
+            format!(
+                "👹 Đang di chuyển tới tọa độ {} ({:.2}, {:.1}, {:.2})...",
+                route.boss_map_label,
+                route.boss_anchor.x,
+                route.boss_anchor.y,
+                route.boss_anchor.z
+            ),
+        );
+        let arrived_anchor = if route.underwater {
+            navigate_to_water_target(
+                &bot,
+                &manager,
+                &runner,
+                session_id,
+                route.boss_anchor,
+                1.4,
+                route.boss_map_label,
+                true,
+                true,
+            )
+            .await
+        } else {
+            navigate_to_coord(
+                &bot,
+                &manager,
+                &runner,
+                session_id,
+                route.boss_anchor,
+                1.1,
+                route.boss_map_label,
+            )
+            .await
+        };
+        if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+            break 'rotation;
+        }
+        if arrived_anchor {
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "success",
+                format!(
+                    "👹 Đã tới tọa độ {} ({:.2}, {:.1}, {:.2}) — bắt đầu quét & đánh Boss{}!",
+                    route.boss_map_label,
+                    route.boss_anchor.x,
+                    route.boss_anchor.y,
+                    route.boss_anchor.z,
+                    if is_multi { " (chế độ xoay vòng)" } else { " liên tục" }
+                ),
+            );
+        } else {
+            manager.log_acc(
+                &acc_id,
+                &username,
+                "warn",
+                format!(
+                    "👹 Đang ở gần khu {} (cách {:.1}m) — bắt đầu quét Boss xung quanh!",
+                    route.boss_map_label,
+                    bot.position().distance_to(anchor_vec)
+                ),
+            );
+        }
+
+        // STEP 4: Continuous Boss Scan, Attack (no movement if already in range!),
+        // hologram "Sẵn sàng" detection -> jump to spawn Boss, and multi-map auto-rotation after kill/cooldown
+        let arrived_at = Instant::now();
+        let mut last_equip_check = Instant::now() - Duration::from_secs(10);
+        let mut last_attack_at = Instant::now() - Duration::from_secs(10);
+        let mut last_chase_at = Instant::now() - Duration::from_secs(10);
+        let mut last_skill_at = Instant::now() - Duration::from_secs(120);
+        let mut last_summon_jump_at = Instant::now() - Duration::from_secs(10);
+        let mut last_fallback_jump_at = Instant::now();
+        let mut last_countdown_log_at = Instant::now() - Duration::from_secs(60);
+        let mut last_mob_seen_at = Instant::now();
+        let mut summon_attempted_at: Option<Instant> = None;
+        let mut summon_attempts: u8 = 0;
+        let mut countdown_seen_since: Option<Instant> = None;
+        let mut countdown_after_engage_since: Option<Instant> = None;
+        let mut chasing = false;
+        let mut engaged_boss = false;
+        let mut advance_to_next = false;
+        let mut loop_delay = Duration::from_millis(120);
+
+        loop {
+            sleep(loop_delay).await;
+            if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                break;
+            }
+
+            // Pause gently while Auto Cất PV or another GUI container is open
+            let has_open_gui = bot
+                .get_component::<Inventory>()
+                .is_some_and(|inv| inv.id != 0);
+            if has_open_gui {
+                loop_delay = Duration::from_millis(350);
                 continue;
             }
-            if farm.auto_skill
-                && ent.dist <= skill_scan_range
-                && nearest_skill.as_ref().is_none_or(|n| ent.dist < n.dist)
-            {
-                nearest_skill = Some(ent.clone());
-            }
-            if ent.dist <= farm.attack_range {
-                in_range.push(ent);
-            } else if farm.boss_auto_chase && ent.dist <= farm.boss_chase_range.clamp(4.0, 36.0) {
-                out_of_range.push(ent);
-            }
-        }
 
-        // Optional Auto Skill (zero-lag aimed cast)
-        if farm.auto_skill
-            && let Some(skill_target) = nearest_skill
-        {
-            let cd = Duration::from_secs_f64(farm.skill_cooldown_secs.clamp(0.25, 120.0));
-            if last_skill_at.elapsed() >= cd && is_holding_sword(&bot) {
-                let aim = if farm.look_at_target {
-                    Some(Vec3::new(
-                        skill_target.pos.x,
-                        skill_target.pos.y + 0.95,
-                        skill_target.pos.z,
-                    ))
-                } else {
-                    None
-                };
-                right_click_held_item_at(&bot, aim);
-                last_skill_at = Instant::now();
-            }
-        }
+            let farm = manager.get_settings().farm;
 
-        if !in_range.is_empty() {
-            // TARGET ALREADY IN ATTACK RANGE -> DO NOT MOVE! Stop any active walk immediately and attack!
-            apply_bot_power_profile(&bot, &runner, 20, 20, 4);
-            if chasing {
-                safe_force_stop_pathfinding(&bot);
-                bot.walk(WalkDirection::None);
-                disable_sprint(&bot);
-                chasing = false;
-            }
-            if route.underwater {
-                bot.set_crouching(false);
-                bot.walk(WalkDirection::None);
-            }
-            engaged_boss = true;
-            last_mob_seen_at = Instant::now();
-
-            in_range.sort_by(|a, b| {
-                let a_boss = a.custom_name.contains("boss");
-                let b_boss = b.custom_name.contains("boss");
-                b_boss
-                    .cmp(&a_boss)
-                    .then_with(|| a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal))
-            });
-
-            let min_interval = Duration::from_secs_f64(1.0 / farm.attacks_per_sec.clamp(0.5, 20.0));
-            let cooldown_ok =
-                !farm.use_attack_cooldown || bot.attack_cooldown_remaining_ticks() == 0;
-            if last_attack_at.elapsed() >= min_interval && cooldown_ok {
-                let count = farm.max_targets_per_tick.clamp(1, 20);
-                for target in in_range.into_iter().take(count) {
-                    if farm.look_at_target {
-                        bot.look_at(Vec3::new(target.pos.x, target.pos.y + 0.9, target.pos.z));
+            // Periodically equip strongest weapon
+            if farm.auto_equip_weapon && last_equip_check.elapsed() >= Duration::from_millis(4500) {
+                last_equip_check = Instant::now();
+                if let Some(wname) = equip_strongest_weapon(&bot).await {
+                    let changed = {
+                        let mut rt = runner.inner.lock();
+                        if rt.farm_weapon.as_deref() != Some(wname.as_str()) {
+                            rt.farm_weapon = Some(wname.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        manager.log_acc(
+                            &acc_id,
+                            &username,
+                            "system",
+                            format!("👹 Farm Boss: đã trang bị vũ khí mạnh nhất [{wname}]."),
+                        );
+                        manager.emit_state();
                     }
-                    bot.attack(target.entity);
                 }
-                last_attack_at = Instant::now();
             }
-            let pace_ms =
-                ((1000.0 / farm.attacks_per_sec.clamp(0.5, 20.0)) * 0.5).clamp(50.0, 140.0) as u64;
-            loop_delay = Duration::from_millis(pace_ms);
-        } else if !out_of_range.is_empty() {
-            // Target outside attack range -> walk cleanly until within attack range!
-            apply_bot_power_profile(&bot, &runner, 20, 20, 4);
-            engaged_boss = true;
-            last_mob_seen_at = Instant::now();
 
-            out_of_range.sort_by(|a, b| {
-                let a_boss = a.custom_name.contains("boss");
-                let b_boss = b.custom_name.contains("boss");
-                b_boss
-                    .cmp(&a_boss)
-                    .then_with(|| b.hp.partial_cmp(&a.hp).unwrap_or(std::cmp::Ordering::Equal))
-                    .then_with(|| a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal))
-            });
-            let target = &out_of_range[0];
-            if route.underwater {
+            let living = safe_nearest_entities::<(
+                With<AbstractLiving>,
+                Without<EntityPlayer>,
+                Without<ArmorStand>,
+                Without<Dead>,
+            )>(&bot);
+
+            let mut in_range: Vec<NearbyEntity> = Vec::new();
+            let mut out_of_range: Vec<NearbyEntity> = Vec::new();
+            let mut nearest_skill: Option<NearbyEntity> = None;
+            let mut any_arena_mob_alive = false;
+            let skill_scan_range = farm.skill_range.clamp(2.0, 32.0).max(farm.attack_range);
+
+            for ent in living {
+                if !is_valid_boss_arena_entity(&ent, bot.entity, anchor_vec) {
+                    continue;
+                }
+                any_arena_mob_alive = true;
+                if farm.auto_skill
+                    && ent.dist <= skill_scan_range
+                    && nearest_skill.as_ref().is_none_or(|n| ent.dist < n.dist)
+                {
+                    nearest_skill = Some(ent.clone());
+                }
+                if ent.dist <= farm.attack_range {
+                    in_range.push(ent);
+                } else if farm.boss_auto_chase
+                    && ent.dist <= farm.boss_chase_range.clamp(4.0, 36.0)
+                {
+                    out_of_range.push(ent);
+                }
+            }
+
+            // Optional Auto Skill (zero-lag aimed cast)
+            if farm.auto_skill
+                && let Some(skill_target) = nearest_skill
+            {
+                let cd = Duration::from_secs_f64(farm.skill_cooldown_secs.clamp(0.25, 120.0));
+                if last_skill_at.elapsed() >= cd && is_holding_sword(&bot) {
+                    let aim = if farm.look_at_target {
+                        Some(Vec3::new(
+                            skill_target.pos.x,
+                            skill_target.pos.y + 0.95,
+                            skill_target.pos.z,
+                        ))
+                    } else {
+                        None
+                    };
+                    right_click_held_item_at(&bot, aim);
+                    last_skill_at = Instant::now();
+                }
+            }
+
+            if !in_range.is_empty() {
+                // TARGET ALREADY IN ATTACK RANGE -> DO NOT MOVE! Stop any active walk immediately and attack!
+                apply_bot_power_profile(&bot, &runner, 20, 20, 4);
                 if chasing {
                     safe_force_stop_pathfinding(&bot);
+                    bot.walk(WalkDirection::None);
+                    disable_sprint(&bot);
                     chasing = false;
                 }
-                bot.look_at(target.pos);
-                if is_bot_in_water(&bot) {
-                    if bot.position().y > target.pos.y + 0.55 {
-                        bot.set_crouching(true);
-                        bot.walk(WalkDirection::Forward);
+                if route.underwater {
+                    bot.set_crouching(false);
+                    bot.walk(WalkDirection::None);
+                }
+                engaged_boss = true;
+                last_mob_seen_at = Instant::now();
+                countdown_seen_since = None;
+                countdown_after_engage_since = None;
+
+                in_range.sort_by(|a, b| {
+                    let a_boss = a.custom_name.contains("boss");
+                    let b_boss = b.custom_name.contains("boss");
+                    b_boss
+                        .cmp(&a_boss)
+                        .then_with(|| a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal))
+                });
+
+                let min_interval = Duration::from_secs_f64(1.0 / farm.attacks_per_sec.clamp(0.5, 20.0));
+                let cooldown_ok =
+                    !farm.use_attack_cooldown || bot.attack_cooldown_remaining_ticks() == 0;
+                if last_attack_at.elapsed() >= min_interval && cooldown_ok {
+                    let count = farm.max_targets_per_tick.clamp(1, 20);
+                    for target in in_range.into_iter().take(count) {
+                        if farm.look_at_target {
+                            bot.look_at(Vec3::new(target.pos.x, target.pos.y + 0.9, target.pos.z));
+                        }
+                        bot.attack(target.entity);
+                    }
+                    last_attack_at = Instant::now();
+                }
+                let pace_ms = ((1000.0 / farm.attacks_per_sec.clamp(0.5, 20.0)) * 0.5)
+                    .clamp(50.0, 140.0) as u64;
+                loop_delay = Duration::from_millis(pace_ms);
+            } else if !out_of_range.is_empty() {
+                // Target outside attack range -> walk cleanly until within attack range!
+                apply_bot_power_profile(&bot, &runner, 20, 20, 4);
+                engaged_boss = true;
+                last_mob_seen_at = Instant::now();
+                countdown_seen_since = None;
+                countdown_after_engage_since = None;
+
+                out_of_range.sort_by(|a, b| {
+                    let a_boss = a.custom_name.contains("boss");
+                    let b_boss = b.custom_name.contains("boss");
+                    b_boss
+                        .cmp(&a_boss)
+                        .then_with(|| b.hp.partial_cmp(&a.hp).unwrap_or(std::cmp::Ordering::Equal))
+                        .then_with(|| a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal))
+                });
+                let target = &out_of_range[0];
+                if route.underwater {
+                    if chasing {
+                        safe_force_stop_pathfinding(&bot);
+                        chasing = false;
+                    }
+                    bot.look_at(target.pos);
+                    if is_bot_in_water(&bot) {
+                        if bot.position().y > target.pos.y + 0.55 {
+                            bot.set_crouching(true);
+                            bot.walk(WalkDirection::Forward);
+                        } else {
+                            bot.set_crouching(false);
+                            if target.dist > 4.0 {
+                                bot.sprint(SprintDirection::Forward);
+                            } else {
+                                bot.walk(WalkDirection::Forward);
+                            }
+                            if bot.position().y < target.pos.y - 0.4 {
+                                bot.jump();
+                            }
+                        }
                     } else {
                         bot.set_crouching(false);
                         if target.dist > 4.0 {
@@ -16303,149 +16537,304 @@ async fn run_boss_farm_flow(
                         } else {
                             bot.walk(WalkDirection::Forward);
                         }
-                        if bot.position().y < target.pos.y - 0.4 {
+                        if has_step_obstacle_ahead(&bot, target.pos) {
                             bot.jump();
                         }
                     }
+                    loop_delay = Duration::from_millis(90);
                 } else {
-                    bot.set_crouching(false);
-                    if target.dist > 4.0 {
-                        bot.sprint(SprintDirection::Forward);
-                    } else {
-                        bot.walk(WalkDirection::Forward);
+                    if last_chase_at.elapsed() >= Duration::from_millis(750) || !chasing {
+                        last_chase_at = Instant::now();
+                        chasing = true;
+                        let stop_radius = (farm.attack_range - 0.65).max(1.5) as f32;
+                        bot.start_goto_with_opts(
+                            RadiusGoal::new(target.pos, stop_radius),
+                            PathfinderOpts::new()
+                                .allow_mining(false)
+                                .retry_on_no_path(false),
+                        );
                     }
-                    if has_step_obstacle_ahead(&bot, target.pos) {
-                        bot.jump();
-                    }
+                    loop_delay = Duration::from_millis(150);
                 }
-                loop_delay = Duration::from_millis(90);
             } else {
-                if last_chase_at.elapsed() >= Duration::from_millis(750) || !chasing {
-                    last_chase_at = Instant::now();
-                    chasing = true;
-                    let stop_radius = (farm.attack_range - 0.65).max(1.5) as f32;
-                    bot.start_goto_with_opts(
-                        RadiusGoal::new(target.pos, stop_radius),
-                        PathfinderOpts::new()
-                            .allow_mining(false)
-                            .retry_on_no_path(false),
-                    );
-                }
-                loop_delay = Duration::from_millis(150);
-            }
-        } else {
-            // No boss / mobs left -> stop chasing and return cleanly to exact boss_anchor!
-            if chasing {
-                stop_pathfinding_clean(&bot).await;
-                chasing = false;
-            }
-            if route.underwater {
-                bot.set_crouching(false);
-                bot.walk(WalkDirection::None);
-            }
-            let cur = bot.position();
-            if cur.distance_to(anchor_vec) > 1.35
-                && last_mob_seen_at.elapsed() >= Duration::from_millis(800)
-            {
-                if engaged_boss {
-                    engaged_boss = false;
-                    manager.log_acc(
-                        &acc_id,
-                        &username,
-                        "success",
-                        format!(
-                            "👹 Đã đánh xong boss/quái — tự động quay về tọa độ ({:.2}, {:.1}, {:.2}) và chờ đợt tiếp...",
-                            route.boss_anchor.x, route.boss_anchor.y, route.boss_anchor.z
-                        ),
-                    );
+                // No attackable/chaseable target right now
+                if chasing {
+                    stop_pathfinding_clean(&bot).await;
+                    chasing = false;
                 }
                 if route.underwater {
-                    let _ = navigate_to_water_target(
-                        &bot,
-                        &manager,
-                        &runner,
-                        session_id,
-                        route.boss_anchor,
-                        1.3,
-                        route.boss_map_label,
-                        true,
-                        true,
-                    )
-                    .await;
-                } else {
-                    let _ = navigate_to_coord(
-                        &bot,
-                        &manager,
-                        &runner,
-                        session_id,
-                        route.boss_anchor,
-                        1.0,
-                        route.boss_map_label,
-                    )
-                    .await;
+                    bot.set_crouching(false);
+                    bot.walk(WalkDirection::None);
                 }
-                loop_delay = Duration::from_millis(200);
-            } else {
-                // Standing at boss anchor waiting for spawn -> watch floating hologram ("1m 12s" -> "Sẵn sàng")!
-                match scan_boss_spawn_hologram(&bot, anchor_vec) {
-                    BossHologramStatus::Ready(txt) => {
-                        if last_summon_jump_at.elapsed() >= Duration::from_secs(3) {
-                            apply_bot_power_profile(&bot, &runner, 20, 20, 4);
-                            bot.jump();
-                            last_summon_jump_at = Instant::now();
-                            last_fallback_jump_at = Instant::now();
+
+                // Multi-boss rotation: once we engaged & defeated the Boss, wait briefly for drops
+                // then immediately warp to the next selected Boss map!
+                if is_multi && engaged_boss {
+                    let holo_now = scan_boss_spawn_hologram(&bot, anchor_vec);
+                    let holo_is_countdown = matches!(holo_now, BossHologramStatus::Countdown(_));
+                    if holo_is_countdown {
+                        let cd_since = *countdown_after_engage_since.get_or_insert_with(Instant::now);
+                        if cd_since.elapsed() >= Duration::from_millis(1800) {
+                            lap_engaged_any = true;
                             manager.log_acc(
                                 &acc_id,
                                 &username,
                                 "success",
                                 format!(
-                                    "👹 Phát hiện chữ [{txt}] tại điểm {} — tự động nhảy lên để spawn Boss!",
-                                    route.boss_map_label
+                                    "👹 Đã đánh xong {} — tự động warp sang {}!",
+                                    route.boss_map_label, next_route.boss_map_label
                                 ),
                             );
-                            sleep(Duration::from_millis(280)).await;
+                            advance_to_next = true;
+                            break;
                         }
-                        loop_delay = Duration::from_millis(250);
-                    }
-                    BossHologramStatus::Countdown(txt) => {
-                        last_fallback_jump_at = Instant::now();
-                        if last_countdown_log_at.elapsed() >= Duration::from_secs(30) {
-                            last_countdown_log_at = Instant::now();
+                    } else {
+                        countdown_after_engage_since = None;
+                        if any_arena_mob_alive {
+                            last_mob_seen_at = Instant::now();
+                        } else if last_mob_seen_at.elapsed() >= Duration::from_millis(2500) {
+                            lap_engaged_any = true;
                             manager.log_acc(
                                 &acc_id,
                                 &username,
-                                "system",
+                                "success",
                                 format!(
-                                    "⏳ {} đang hồi sinh ({txt}) — chờ hiện [Sẵn sàng] để nhảy spawn Boss...",
-                                    route.boss_map_label
+                                    "👹 Đã đánh xong {} — tự động warp sang {}!",
+                                    route.boss_map_label, next_route.boss_map_label
                                 ),
                             );
+                            advance_to_next = true;
+                            break;
                         }
-                        apply_bot_power_profile(&bot, &runner, 10, 10, 4);
-                        loop_delay = Duration::from_millis(350);
                     }
-                    BossHologramStatus::Unknown => {
-                        if last_fallback_jump_at.elapsed() >= Duration::from_secs(120) {
-                            apply_bot_power_profile(&bot, &runner, 20, 20, 4);
-                            bot.jump();
-                            last_summon_jump_at = Instant::now();
+                    loop_delay = Duration::from_millis(220);
+                    continue;
+                }
+
+                if any_arena_mob_alive {
+                    last_mob_seen_at = Instant::now();
+                }
+
+                let cur = bot.position();
+                if cur.distance_to(anchor_vec) > 1.35
+                    && last_mob_seen_at.elapsed() >= Duration::from_millis(800)
+                {
+                    if engaged_boss {
+                        engaged_boss = false;
+                        manager.log_acc(
+                            &acc_id,
+                            &username,
+                            "success",
+                            format!(
+                                "👹 Đã đánh xong boss/quái — tự động quay về tọa độ ({:.2}, {:.1}, {:.2}) và chờ đợt tiếp...",
+                                route.boss_anchor.x, route.boss_anchor.y, route.boss_anchor.z
+                            ),
+                        );
+                    }
+                    if route.underwater {
+                        let _ = navigate_to_water_target(
+                            &bot,
+                            &manager,
+                            &runner,
+                            session_id,
+                            route.boss_anchor,
+                            1.3,
+                            route.boss_map_label,
+                            true,
+                            true,
+                        )
+                        .await;
+                    } else {
+                        let _ = navigate_to_coord(
+                            &bot,
+                            &manager,
+                            &runner,
+                            session_id,
+                            route.boss_anchor,
+                            1.0,
+                            route.boss_map_label,
+                        )
+                        .await;
+                    }
+                    loop_delay = Duration::from_millis(200);
+                } else {
+                    // Standing at boss anchor waiting for spawn -> watch floating hologram ("1m 12s" -> "Sẵn sàng")!
+                    match scan_boss_spawn_hologram(&bot, anchor_vec) {
+                        BossHologramStatus::Ready(txt) => {
+                            countdown_seen_since = None;
+                            if is_multi
+                                && summon_attempts >= 4
+                                && summon_attempted_at
+                                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(12))
+                            {
+                                manager.log_acc(
+                                    &acc_id,
+                                    &username,
+                                    "warn",
+                                    format!(
+                                        "⚠️ Đã nhảy gọi Boss tại {} nhưng chưa thấy Boss xuất hiện — tự động chuyển sang {}!",
+                                        route.boss_map_label, next_route.boss_map_label
+                                    ),
+                                );
+                                advance_to_next = true;
+                                break;
+                            }
+                            if last_summon_jump_at.elapsed() >= Duration::from_secs(3) {
+                                apply_bot_power_profile(&bot, &runner, 20, 20, 4);
+                                bot.jump();
+                                last_summon_jump_at = Instant::now();
+                                last_fallback_jump_at = Instant::now();
+                                summon_attempts = summon_attempts.saturating_add(1);
+                                if summon_attempted_at.is_none() {
+                                    summon_attempted_at = Some(Instant::now());
+                                }
+                                manager.log_acc(
+                                    &acc_id,
+                                    &username,
+                                    "success",
+                                    format!(
+                                        "👹 Phát hiện chữ [{txt}] tại điểm {} — tự động nhảy lên để spawn Boss!",
+                                        route.boss_map_label
+                                    ),
+                                );
+                                sleep(Duration::from_millis(280)).await;
+                            }
+                            loop_delay = Duration::from_millis(250);
+                        }
+                        BossHologramStatus::Countdown(txt) => {
                             last_fallback_jump_at = Instant::now();
-                            manager.log_acc(
-                                &acc_id,
-                                &username,
-                                "system",
-                                format!(
-                                    "👹 Chưa thấy chữ đếm ngược sau 2 phút — tự động nhảy lên kiểm tra spawn {}!",
-                                    route.boss_map_label
-                                ),
-                            );
-                            sleep(Duration::from_millis(280)).await;
+                            if is_multi {
+                                let cd_since = *countdown_seen_since.get_or_insert_with(Instant::now);
+                                if !any_arena_mob_alive
+                                    && cd_since.elapsed() >= Duration::from_millis(2200)
+                                {
+                                    manager.log_acc(
+                                        &acc_id,
+                                        &username,
+                                        "system",
+                                        format!(
+                                            "⏳ {} đang hồi sinh ({txt}) — tự động chuyển sang {}!",
+                                            route.boss_map_label, next_route.boss_map_label
+                                        ),
+                                    );
+                                    advance_to_next = true;
+                                    break;
+                                }
+                                loop_delay = Duration::from_millis(250);
+                            } else {
+                                if last_countdown_log_at.elapsed() >= Duration::from_secs(30) {
+                                    last_countdown_log_at = Instant::now();
+                                    manager.log_acc(
+                                        &acc_id,
+                                        &username,
+                                        "system",
+                                        format!(
+                                            "⏳ {} đang hồi sinh ({txt}) — chờ hiện [Sẵn sàng] để nhảy spawn Boss...",
+                                            route.boss_map_label
+                                        ),
+                                    );
+                                }
+                                apply_bot_power_profile(&bot, &runner, 10, 10, 4);
+                                loop_delay = Duration::from_millis(350);
+                            }
                         }
-                        apply_bot_power_profile(&bot, &runner, 10, 10, 4);
-                        loop_delay = Duration::from_millis(350);
+                        BossHologramStatus::Unknown => {
+                            if is_multi {
+                                if arrived_at.elapsed() >= Duration::from_secs(2)
+                                    && summon_attempts < 2
+                                    && last_summon_jump_at.elapsed() >= Duration::from_secs(3)
+                                {
+                                    apply_bot_power_profile(&bot, &runner, 20, 20, 4);
+                                    bot.jump();
+                                    last_summon_jump_at = Instant::now();
+                                    summon_attempts = summon_attempts.saturating_add(1);
+                                    if summon_attempted_at.is_none() {
+                                        summon_attempted_at = Some(Instant::now());
+                                    }
+                                    sleep(Duration::from_millis(280)).await;
+                                } else if !any_arena_mob_alive
+                                    && arrived_at.elapsed() >= Duration::from_secs(10)
+                                {
+                                    manager.log_acc(
+                                        &acc_id,
+                                        &username,
+                                        "system",
+                                        format!(
+                                            "👹 Chưa thấy Boss tại {} — tự động chuyển sang {}!",
+                                            route.boss_map_label, next_route.boss_map_label
+                                        ),
+                                    );
+                                    advance_to_next = true;
+                                    break;
+                                }
+                                loop_delay = Duration::from_millis(250);
+                            } else {
+                                if last_fallback_jump_at.elapsed() >= Duration::from_secs(120) {
+                                    apply_bot_power_profile(&bot, &runner, 20, 20, 4);
+                                    bot.jump();
+                                    last_summon_jump_at = Instant::now();
+                                    last_fallback_jump_at = Instant::now();
+                                    manager.log_acc(
+                                        &acc_id,
+                                        &username,
+                                        "system",
+                                        format!(
+                                            "👹 Chưa thấy chữ đếm ngược sau 2 phút — tự động nhảy lên kiểm tra spawn {}!",
+                                            route.boss_map_label
+                                        ),
+                                    );
+                                    sleep(Duration::from_millis(280)).await;
+                                }
+                                apply_bot_power_profile(&bot, &runner, 10, 10, 4);
+                                loop_delay = Duration::from_millis(350);
+                            }
+                        }
                     }
                 }
             }
+        }
+
+        if runner.is_session_valid(&bot, session_id) {
+            bot.set_crouching(false);
+            bot.walk(WalkDirection::None);
+            disable_sprint(&bot);
+        }
+        stop_pathfinding_clean(&bot).await;
+
+        if !advance_to_next
+            || !is_multi
+            || !runner.is_session_valid(&bot, session_id)
+            || runner.is_task_cancelled()
+        {
+            break 'rotation;
+        }
+
+        lap_steps += 1;
+        route_idx = next_idx;
+        rotated_from_prev = true;
+
+        if lap_steps >= routes.len() {
+            if !lap_engaged_any {
+                manager.log_acc(
+                    &acc_id,
+                    &username,
+                    "system",
+                    format!(
+                        "⏳ Tất cả {} bản đồ Boss đã chọn đều đang hồi — nghỉ 12 giây rồi xoay vòng lại...",
+                        routes.len()
+                    ),
+                );
+                for _ in 0..48 {
+                    sleep(Duration::from_millis(250)).await;
+                    if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                        break 'rotation;
+                    }
+                }
+            }
+            lap_steps = 0;
+            lap_engaged_any = false;
+        } else {
+            sleep(Duration::from_millis(450)).await;
         }
     }
 
@@ -16454,9 +16843,11 @@ async fn run_boss_farm_flow(
     }
     stop_pathfinding_clean(&bot).await;
     let mut rt = runner.inner.lock();
-    if rt.session_id == session_id {
+    if rt.session_id == session_id && !runner.is_task_cancelled() {
         rt.active_task_handle = None;
         if rt.phase == "boss_farming" {
+            rt.boss_farm_map = None;
+            rt.boss_farm_queue.clear();
             rt.phase = "online".to_string();
         }
     }
