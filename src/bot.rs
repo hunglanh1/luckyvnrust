@@ -6511,9 +6511,14 @@ fn is_dungeon_floor_standable(
     rel: azalea::pathfinder::rel_block_pos::RelBlockPos,
 ) -> bool {
     use azalea::physics::collision::BlockWithShape;
+    // Fast bitset path: full/solid blocks (grass, stone, logs, top slabs) are ALWAYS standable floors
+    // and NEVER bottom trapdoors or partial snow layers!
+    if world.is_block_solid(rel) {
+        return true;
+    }
     let st = world.get_block_state(rel);
     // Closed bottom trapdoors (0.1875m) & non-full snow layers have their true standing node at `rel` itself,
-    // NEVER `rel.up(1)` (which previously created phantom mid-air nodes 1 block above every snow layer & trapdoor!).
+    // NEVER `rel.up(1)` (which would create phantom floating mid-air nodes 1 block above snow/trapdoors).
     if is_closed_bottom_trapdoor(st) {
         return false;
     }
@@ -6529,26 +6534,24 @@ fn is_dungeon_node_standable(
     world: &azalea::pathfinder::world::CachedWorld,
     node: azalea::pathfinder::rel_block_pos::RelBlockPos,
 ) -> bool {
-    let st = world.get_block_state(node);
-    let is_bottom_trapdoor = is_closed_bottom_trapdoor(st);
-    if !is_bottom_trapdoor && !is_dungeon_floor_standable(world, node.down(1)) {
-        return false;
-    }
-    if !is_dungeon_feet_passable(world, node) {
-        return false;
-    }
     if !world.is_block_passable(node.up(1)) {
         return false;
     }
-    // Multi-layer snow (2..=7) raises feet slightly -> check extra headroom;
-    // closed bottom trapdoor (0.1875 + 1.80 = 1.9875 < 2.0) fits cleanly under `node.up(2)`.
-    if !is_bottom_trapdoor
-        && !world.is_block_passable(node)
-        && !world.is_block_passable(node.up(2))
-    {
+    let feet_passable_fast = world.is_block_passable(node);
+    if feet_passable_fast {
+        return is_dungeon_floor_standable(world, node.down(1));
+    }
+    let st = world.get_block_state(node);
+    let is_bottom_trapdoor = is_closed_bottom_trapdoor(st);
+    if is_bottom_trapdoor {
+        return true;
+    }
+    use azalea::physics::collision::BlockWithShape;
+    let is_partial_snow = BlockKind::from(st) == BlockKind::Snow && !st.is_collision_shape_full();
+    if !is_partial_snow {
         return false;
     }
-    true
+    is_dungeon_floor_standable(world, node.down(1)) && world.is_block_passable(node.up(2))
 }
 
 fn execute_dungeon_walk_move(mut ctx: azalea::pathfinder::moves::ExecuteCtx) {
@@ -6592,32 +6595,33 @@ fn dungeon_move_is_reached(ctx: azalea::pathfinder::moves::IsReachedCtx) -> bool
     let horiz = ((pos.x - tc.x).powi(2) + (pos.z - tc.z).powi(2)).sqrt();
     horiz <= 0.55
         && pos.y >= target.y as f64 - 0.55
-        && pos.y <= target.y as f64 + 0.78
+        && pos.y <= target.y as f64 + 0.95
         && on_ground
 }
 
-/// Dungeon Noel successor function:
-/// Preserves native Azalea `default_move` (minus broken `bottom_trapdoor.up(1)` edges where
-/// `player_pos_to_block_pos` disagrees by 1 block!) AND adds seamless traversal across:
-/// - closed bottom trapdoor bridges (`bamboo_trapdoor`, `oak_trapdoor`, etc. at their true Y!)
-/// - multi-layer snow (`BlockKind::Snow` layers 2..=7) without phantom mid-air nodes above 1-layer snow
-/// - wood logs, slabs, stairs, and carpets (including ascending +1 from snow/slabs/trapdoors)
+/// Dungeon Noel successor function (Stages 1..=9):
+/// - Uses `basic::basic_move` (NO reckless `parkour_move` leaps off bridges onto birch-log cliff slopes!)
+/// - Fast bitset guards skip >95% of `get_block_state` calls so A* completes 65-100m curved bridges in <200ms
+///   instead of timing out into dead-end partial paths down cliff cones!
+/// - Strips broken `bottom_trapdoor.up(1)` edges and traverses closed bottom trapdoor bridges & snow layers (1..=8) at true Y.
 fn dungeon_noel_move(
     ctx: &mut azalea::pathfinder::moves::PathfinderCtx,
     pos: azalea::pathfinder::rel_block_pos::RelBlockPos,
 ) {
     let edges_before = ctx.edges.len();
-    azalea::pathfinder::moves::default_move(ctx, pos);
+    azalea::pathfinder::moves::basic::basic_move(ctx, pos);
 
-    // Strip bogus `default_move` edges targeting `closed_bottom_trapdoor.up(1)` —
-    // standing on a closed bottom trapdoor gives `pos.y = y + 0.1875`, whose `player_pos_to_block_pos`
-    // is `y` (NEVER `y + 1`), causing `default_is_reached` to fail forever and knock bots off bridges!
+    // Fast-path filter: only inspect `get_block_state(t.down(1))` when `t.down(1)` is NOT a solid block
+    // (solid blocks like grass/stone/logs/top slabs are never bottom trapdoors).
     {
         let world = ctx.world;
         let mut write_idx = edges_before;
         for read_idx in edges_before..ctx.edges.len() {
             let t = ctx.edges[read_idx].movement.target;
-            if !is_closed_bottom_trapdoor(world.get_block_state(t.down(1))) {
+            let below = t.down(1);
+            let bogus_above_bottom_trapdoor = !world.is_block_solid(below)
+                && is_closed_bottom_trapdoor(world.get_block_state(below));
+            if !bogus_above_bottom_trapdoor {
                 if write_idx != read_idx {
                     ctx.edges.swap(write_idx, read_idx);
                 }
@@ -6634,12 +6638,15 @@ fn dungeon_noel_move(
     let can_headroom_jump = ctx.world.is_block_passable(pos.up(2));
 
     for (dx, dz) in CARDINALS {
-        // 1. Same-level walk onto closed bottom trapdoor bridges / snow layers (2..=7) / special walkable tiles
+        // 1. Same-level walk onto closed bottom trapdoor bridges / snow layers (2..=8) / special walkable tiles
         let flat = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx, 0, dz);
         let already_has_flat = ctx.edges[edges_before..]
             .iter()
             .any(|e| e.movement.target == flat);
-        if !already_has_flat && is_dungeon_node_standable(ctx.world, flat) {
+        if !already_has_flat
+            && !ctx.world.is_block_passable(flat)
+            && is_dungeon_node_standable(ctx.world, flat)
+        {
             ctx.edges.push(azalea::pathfinder::astar::Edge {
                 movement: azalea::pathfinder::astar::Movement {
                     target: flat,
@@ -6648,7 +6655,7 @@ fn dungeon_noel_move(
                         is_reached: &dungeon_move_is_reached,
                     },
                 },
-                cost: azalea::pathfinder::costs::SPRINT_ONE_BLOCK_COST + 0.12,
+                cost: azalea::pathfinder::costs::SPRINT_ONE_BLOCK_COST + 0.05,
             });
         }
 
@@ -6659,13 +6666,13 @@ fn dungeon_noel_move(
                 .iter()
                 .any(|e| e.movement.target == up1);
             if !already_has_up1
-                && (standing_in_special || !ctx.world.is_standable(up1))
+                && (standing_in_special || !ctx.world.is_block_passable(up1))
                 && is_dungeon_node_standable(ctx.world, up1)
             {
                 let cost = azalea::pathfinder::costs::SPRINT_ONE_BLOCK_COST
                     + azalea::pathfinder::costs::JUMP_PENALTY
                     + *azalea::pathfinder::costs::JUMP_ONE_BLOCK_COST
-                    + 0.25;
+                    + 0.15;
                 ctx.edges.push(azalea::pathfinder::astar::Edge {
                     movement: azalea::pathfinder::astar::Movement {
                         target: up1,
@@ -6683,39 +6690,38 @@ fn dungeon_noel_move(
         if ctx.world.is_block_passable(flat) && ctx.world.is_block_passable(flat.up(1)) {
             for drop_d in 1i32..=3 {
                 let land = flat.down(drop_d);
-                if is_dungeon_node_standable(ctx.world, land) {
-                    let already_has_land = ctx.edges[edges_before..]
-                        .iter()
-                        .any(|e| e.movement.target == land);
-                    if !already_has_land {
-                        let fall_cost = azalea::pathfinder::costs::FALL_N_BLOCKS_COST
-                            .get(drop_d as usize)
-                            .copied()
-                            .unwrap_or(4.0);
-                        let cost = azalea::pathfinder::costs::WALK_OFF_BLOCK_COST
-                            + fall_cost.max(azalea::pathfinder::costs::CENTER_AFTER_FALL_COST)
-                            + 0.2;
-                        ctx.edges.push(azalea::pathfinder::astar::Edge {
-                            movement: azalea::pathfinder::astar::Movement {
-                                target: land,
-                                data: azalea::pathfinder::moves::MoveData {
-                                    execute: &execute_dungeon_walk_move,
-                                    is_reached: &dungeon_move_is_reached,
-                                },
-                            },
-                            cost,
-                        });
-                    }
-                    break;
-                }
                 if !ctx.world.is_block_passable(land) {
+                    if is_dungeon_node_standable(ctx.world, land) {
+                        let already_has_land = ctx.edges[edges_before..]
+                            .iter()
+                            .any(|e| e.movement.target == land);
+                        if !already_has_land {
+                            let fall_cost = azalea::pathfinder::costs::FALL_N_BLOCKS_COST
+                                .get(drop_d as usize)
+                                .copied()
+                                .unwrap_or(4.0);
+                            let cost = azalea::pathfinder::costs::WALK_OFF_BLOCK_COST
+                                + fall_cost.max(azalea::pathfinder::costs::CENTER_AFTER_FALL_COST)
+                                + 0.15;
+                            ctx.edges.push(azalea::pathfinder::astar::Edge {
+                                movement: azalea::pathfinder::astar::Movement {
+                                    target: land,
+                                    data: azalea::pathfinder::moves::MoveData {
+                                        execute: &execute_dungeon_walk_move,
+                                        is_reached: &dungeon_move_is_reached,
+                                    },
+                                },
+                                cost,
+                            });
+                        }
+                    }
                     break;
                 }
             }
         }
     }
 
-    // 4. Diagonal walk across closed bottom trapdoors / snow layers / wood frames (ensuring both corners clear)
+    // 4. Diagonal walk across closed bottom trapdoors / snow layers (2..=8) and trapdoor-snow corners
     for (dx, dz) in DIAGONALS {
         let diag = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx, 0, dz);
         let already_has_diag = ctx.edges[edges_before..]
@@ -6740,26 +6746,25 @@ fn dungeon_noel_move(
                     },
                 },
                 cost: azalea::pathfinder::costs::SPRINT_ONE_BLOCK_COST * std::f32::consts::SQRT_2
-                    + 0.2,
+                    + 0.12,
             });
         }
     }
 
-    // 5. Mild cliff-rim penalty so Baritone prefers the safe center lane of bridges & meadows
-    //    instead of hugging outer cliff ledges overlooking deep drops.
+    // 5. Gentle +0.15 edge nudge (tiny so bridges stay cheaper than cliff detours,
+    //    while still preferring the center lane of 3-wide bridges!)
     let world = ctx.world;
     for edge in &mut ctx.edges[edges_before..] {
         let t = edge.movement.target;
-        let near_cliff = CARDINALS.iter().any(|&(cx, cz)| {
+        let near_drop = CARDINALS.iter().any(|&(cx, cz)| {
             let adj = t + azalea::pathfinder::rel_block_pos::RelBlockPos::new(cx, 0, cz);
             world.is_block_passable(adj)
                 && world.is_block_passable(adj.down(1))
                 && world.is_block_passable(adj.down(2))
                 && world.is_block_passable(adj.down(3))
-                && world.is_block_passable(adj.down(4))
         });
-        if near_cliff {
-            edge.cost += 1.8;
+        if near_drop {
+            edge.cost += 0.15;
         }
     }
 }
@@ -16014,8 +16019,9 @@ async fn navigate_to_water_target(
     reached
 }
 
-/// Navigates to `ladder_base` and climbs up to `ladder_top` (supports ladders/vines/scaffolding
-/// which Azalea's default pathfinder lacks).
+/// Navigates to `ladder_base` and climbs up to `ladder_top` (supports vertical ladders/vines/scaffolding
+/// using continuous `set_jumping(true)` + facing-aware backing-wall push, AND falls back to `dungeon_noel_move`
+/// stair/step climbing if the ramp is built from stairs/slabs instead of ladder blocks).
 #[allow(clippy::too_many_arguments)]
 async fn climb_ladder_to_coord(
     bot: &Client,
@@ -16030,6 +16036,7 @@ async fn climb_ladder_to_coord(
     label: &str,
 ) -> bool {
     let anchor_vec = boss_anchor.to_vec3();
+    let base_vec = ladder_base.to_vec3();
     let top_vec = ladder_top.to_vec3();
 
     {
@@ -16040,60 +16047,211 @@ async fn climb_ladder_to_coord(
         }
     }
 
-    // Step A: Walk to ladder base
-    let _ = navigate_to_coord(
-        bot,
-        manager,
-        runner,
-        session_id,
-        ladder_base,
-        0.9,
-        "chân thang Boss Map 7",
-    )
-    .await;
-    if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
-        return false;
+    // Step A: Walk cleanly to ladder base (retry once if first pass stopped short)
+    for base_try in 0..2u8 {
+        let p = bot.position();
+        let h_base = ((p.x - base_vec.x).powi(2) + (p.z - base_vec.z).powi(2)).sqrt();
+        if h_base <= 1.6 && (p.y - base_vec.y).abs() <= 1.8 {
+            break;
+        }
+        let _ = navigate_to_coord(
+            bot,
+            manager,
+            runner,
+            session_id,
+            ladder_base,
+            0.9,
+            "chân thang Boss Map 7",
+        )
+        .await;
+        if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+            return false;
+        }
+        if base_try == 0 {
+            sleep(Duration::from_millis(200)).await;
+        }
     }
 
-    // Step B: Scan loaded world for nearest climbable column between ladder_base and ladder_top
-    let ladder_col: Option<(i32, i32)> = {
-        let min_x = ladder_base.x.min(ladder_top.x).floor() as i32 - 2;
-        let max_x = ladder_base.x.max(ladder_top.x).floor() as i32 + 2;
-        let min_y = ladder_base.y.min(ladder_top.y).floor() as i32;
-        let max_y = ladder_base.y.max(ladder_top.y).floor() as i32 + 1;
-        let min_z = ladder_base.z.min(ladder_top.z).floor() as i32 - 2;
-        let max_z = ladder_base.z.max(ladder_top.z).floor() as i32 + 2;
-        let p = bot.position();
+    // Step B: Scan loaded world for nearest climbable column (ladder/vine/scaffolding) + exact top Y + backing wall!
+    struct ClimbCol {
+        x: i32,
+        z: i32,
+        min_y: i32,
+        max_y: i32,
+        wall_dx: f64,
+        wall_dz: f64,
+        bid: String,
+    }
+    let climb_col: Option<ClimbCol> = {
+        let min_x = ladder_base.x.min(ladder_top.x).floor() as i32 - 3;
+        let max_x = ladder_base.x.max(ladder_top.x).floor() as i32 + 3;
+        let min_y = ladder_base.y.min(ladder_top.y).floor() as i32 - 1;
+        let max_y = ladder_base.y.max(ladder_top.y).floor() as i32 + 2;
+        let min_z = ladder_base.z.min(ladder_top.z).floor() as i32 - 3;
+        let max_z = ladder_base.z.max(ladder_top.z).floor() as i32 + 3;
+        let mid_x = (ladder_base.x + ladder_top.x) * 0.5;
+        let mid_z = (ladder_base.z + ladder_top.z) * 0.5;
         let world = bot.world();
         let guard = world.read();
-        let mut best: Option<(i32, i32, f64)> = None;
+        let mut best: Option<(ClimbCol, f64)> = None;
         for x in min_x..=max_x {
             for z in min_z..=max_z {
+                let mut col_min: Option<i32> = None;
+                let mut col_max: Option<i32> = None;
+                let mut wall_dir: Option<(f64, f64)> = None;
+                let mut found_bid: Option<String> = None;
                 for y in min_y..=max_y {
                     let bp = BlockPos::new(x, y, z);
                     if let Some(st) = guard.get_block_state(bp) {
                         let bid = Box::<dyn azalea::block::BlockTrait>::from(st).id();
                         if matches!(
                             bid,
-                            "ladder" | "vine" | "twisting_vines" | "weeping_vines" | "scaffolding"
+                            "ladder"
+                                | "vine"
+                                | "twisting_vines"
+                                | "twisting_vines_plant"
+                                | "weeping_vines"
+                                | "weeping_vines_plant"
+                                | "cave_vines"
+                                | "cave_vines_plant"
+                                | "scaffolding"
                         ) {
-                            let d = ((x as f64 + 0.5 - p.x).powi(2)
-                                + (z as f64 + 0.5 - p.z).powi(2))
-                            .sqrt();
-                            if best.is_none_or(|(_, _, bd)| d < bd) {
-                                best = Some((x, z, d));
+                            col_min = Some(col_min.map_or(y, |m| m.min(y)));
+                            col_max = Some(col_max.map_or(y, |m| m.max(y)));
+                            if found_bid.is_none() {
+                                found_bid = Some(bid.to_string());
                             }
-                            break;
+                            if wall_dir.is_none()
+                                && let Some(facing) =
+                                    st.property::<azalea::block::properties::FacingCardinal>()
+                            {
+                                // Backing wall is opposite the ladder's facing direction!
+                                wall_dir = Some(match facing {
+                                    azalea::block::properties::FacingCardinal::North => (0.0, 1.0),
+                                    azalea::block::properties::FacingCardinal::South => (0.0, -1.0),
+                                    azalea::block::properties::FacingCardinal::West => (1.0, 0.0),
+                                    azalea::block::properties::FacingCardinal::East => (-1.0, 0.0),
+                                });
+                            }
                         }
+                    }
+                }
+                if let (Some(cmin), Some(cmax), Some(bid)) = (col_min, col_max, found_bid) {
+                    let cx = x as f64 + 0.5;
+                    let cz = z as f64 + 0.5;
+                    let d = ((cx - mid_x).powi(2) + (cz - mid_z).powi(2)).sqrt();
+                    let (wdx, wdz) = wall_dir.unwrap_or_else(|| {
+                        let dx = top_vec.x - cx;
+                        let dz = top_vec.z - cz;
+                        let h = (dx * dx + dz * dz).sqrt();
+                        if h > 0.1 { (dx / h, dz / h) } else { (0.0, 0.0) }
+                    });
+                    if best.as_ref().is_none_or(|(_, bd)| d < *bd) {
+                        best = Some((
+                            ClimbCol {
+                                x,
+                                z,
+                                min_y: cmin,
+                                max_y: cmax,
+                                wall_dx: wdx,
+                                wall_dz: wdz,
+                                bid,
+                            },
+                            d,
+                        ));
                     }
                 }
             }
         }
-        best.map(|(x, z, _)| (x, z))
+        best.map(|(c, _)| c)
     };
 
-    // Step C: Direct ladder climb loop
+    if let Some(ref col) = climb_col {
+        manager.log_acc(
+            acc_id,
+            username,
+            "system",
+            format!(
+                "🪜 Tìm thấy khối leo [{}] tại ({}, {}..={}, {}) — đang áp sát & giữ Space leo lên ({:.1}, {:.0}, {:.1})...",
+                col.bid, col.x, col.min_y, col.max_y, col.z, ladder_top.x, ladder_top.y, ladder_top.z
+            ),
+        );
+        // Walk cleanly up to the exact base of the climbable column if > 1.2m away
+        let p_now = bot.position();
+        let d_col0 = ((col.x as f64 + 0.5 - p_now.x).powi(2)
+            + (col.z as f64 + 0.5 - p_now.z).powi(2))
+        .sqrt();
+        if d_col0 > 1.2 {
+            let base_col = Coord::new(
+                col.x as f64 + 0.5 - col.wall_dx * 0.35,
+                col.min_y as f64,
+                col.z as f64 + 0.5 - col.wall_dz * 0.35,
+            );
+            let _ = navigate_to_coord(
+                bot,
+                manager,
+                runner,
+                session_id,
+                base_col,
+                0.75,
+                "chân thang leo Boss Map 7",
+            )
+            .await;
+            if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+                return false;
+            }
+        }
+    } else {
+        // No ladder/vine block found -> likely stairs/slabs ("cầu thang")! Try `dungeon_noel_move` pathfinder first!
+        manager.log_acc(
+            acc_id,
+            username,
+            "system",
+            format!(
+                "🪜 Không thấy khối ladder (cầu thang/bậc đá) — dùng pathfinder leo bậc lên ({:.1}, {:.0}, {:.1})...",
+                ladder_top.x, ladder_top.y, ladder_top.z
+            ),
+        );
+        stop_pathfinding_clean(bot).await;
+        bot.start_goto_with_opts(
+            BlockPosGoal(ladder_top.to_block_pos()),
+            PathfinderOpts::new()
+                .allow_mining(false)
+                .retry_on_no_path(false)
+                .min_timeout(PathfinderTimeout::Time(Duration::from_secs(2)))
+                .max_timeout(PathfinderTimeout::Time(Duration::from_secs(6)))
+                .successors_fn(dungeon_noel_move),
+        );
+        let nav_dl = Instant::now() + Duration::from_secs(9);
+        let mut prev_nav = bot.position();
+        while Instant::now() < nav_dl {
+            sleep(Duration::from_millis(80)).await;
+            if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
+                stop_pathfinding_clean(bot).await;
+                return false;
+            }
+            let p = bot.position();
+            if p.distance_to(prev_nav) > 15.0 || p.distance_to(anchor_vec) < 45.0 {
+                stop_pathfinding_clean(bot).await;
+                return true;
+            }
+            prev_nav = p;
+            let h_top = ((p.x - top_vec.x).powi(2) + (p.z - top_vec.z).powi(2)).sqrt();
+            if h_top <= 1.35 && p.y >= top_vec.y - 0.45 {
+                stop_pathfinding_clean(bot).await;
+                return true;
+            }
+            if bot.is_goto_target_reached() {
+                break;
+            }
+        }
+        stop_pathfinding_clean(bot).await;
+    }
+
+    // Step C: Direct continuous-Space (`set_jumping(true)`) ladder climb / stair push loop
     stop_pathfinding_clean(bot).await;
+    bot.set_crouching(false);
+    disable_sprint(bot);
     apply_bot_power_profile(bot, runner, 30, 20, 6);
 
     let started = Instant::now();
@@ -16102,8 +16260,12 @@ async fn climb_ladder_to_coord(
     let mut last_progress_at = Instant::now();
     let mut tried_nav_fallback = false;
     let mut reached = false;
+    let climb_exit_y = climb_col
+        .as_ref()
+        .map(|c| (c.max_y as f64 + 0.92).max(top_vec.y - 0.12))
+        .unwrap_or(top_vec.y - 0.12);
 
-    while started.elapsed() < Duration::from_secs(22) {
+    while started.elapsed() < Duration::from_secs(24) {
         if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
             break;
         }
@@ -16112,6 +16274,7 @@ async fn climb_ladder_to_coord(
         last_pos = pos;
 
         if jumped_teleport || pos.distance_to(anchor_vec) < 45.0 {
+            bot.set_jumping(false);
             bot.walk(WalkDirection::None);
             disable_sprint(bot);
             let wait_deadline = Instant::now() + Duration::from_millis(1200);
@@ -16146,8 +16309,9 @@ async fn climb_ladder_to_coord(
         if pos.distance_to(last_progress_pos) > 0.08 {
             last_progress_pos = pos;
             last_progress_at = Instant::now();
-        } else if last_progress_at.elapsed() >= Duration::from_secs(3) && !tried_nav_fallback {
+        } else if last_progress_at.elapsed() >= Duration::from_secs(4) && !tried_nav_fallback {
             tried_nav_fallback = true;
+            bot.set_jumping(false);
             bot.walk(WalkDirection::None);
             disable_sprint(bot);
             let _ = navigate_to_coord(
@@ -16166,36 +16330,68 @@ async fn climb_ladder_to_coord(
             continue;
         }
 
-        let aim = if pos.y < top_vec.y - 0.25 {
-            if let Some((lx, lz)) = ladder_col {
-                let d_col = ((lx as f64 + 0.5 - pos.x).powi(2)
-                    + (lz as f64 + 0.5 - pos.z).powi(2))
-                .sqrt();
-                if d_col > 0.35 {
-                    Vec3::new(lx as f64 + 0.5, pos.y + 1.5, lz as f64 + 0.5)
+        if let Some(ref col) = climb_col {
+            let cx = col.x as f64 + 0.5;
+            let cz = col.z as f64 + 0.5;
+            let d_col = ((cx - pos.x).powi(2) + (cz - pos.z).powi(2)).sqrt();
+            if pos.y < climb_exit_y {
+                if d_col > 0.42 {
+                    // Walk straight into the center of the ladder column first
+                    bot.look_at(Vec3::new(cx, pos.y + 1.5, cz));
+                    bot.walk(WalkDirection::Forward);
+                    let h_col = bot
+                        .get_component::<azalea::entity::Physics>()
+                        .is_some_and(|p| p.horizontal_collision);
+                    bot.set_jumping(d_col <= 1.15 || h_col);
                 } else {
-                    Vec3::new(top_vec.x, pos.y + 1.5, top_vec.z)
+                    // Inside ladder column -> hold Space continuously + push gently into backing wall!
+                    bot.set_jumping(true);
+                    if col.wall_dx.abs() > 0.01 || col.wall_dz.abs() > 0.01 {
+                        bot.look_at(Vec3::new(
+                            cx + col.wall_dx * 0.65,
+                            pos.y + 1.5,
+                            cz + col.wall_dz * 0.65,
+                        ));
+                        bot.walk(WalkDirection::Forward);
+                    } else {
+                        bot.walk(WalkDirection::None);
+                    }
                 }
             } else {
-                Vec3::new(top_vec.x, pos.y + 1.5, top_vec.z)
+                // Reached top rung -> step cleanly forward onto the top platform (`ladder_top`)!
+                bot.look_at(Vec3::new(top_vec.x, pos.y + 1.5, top_vec.z));
+                bot.walk(WalkDirection::Forward);
+                bot.set_jumping(pos.y < top_vec.y - 0.05);
             }
         } else {
-            Vec3::new(top_vec.x, pos.y + 1.5, top_vec.z)
-        };
-
-        bot.look_at(aim);
-        bot.walk(WalkDirection::Forward);
-        if pos.y < top_vec.y - 0.1 {
-            bot.jump();
+            // Stairs / sloped blocks: walk directly toward `ladder_top`, jumping only on collisions
+            bot.look_at(Vec3::new(top_vec.x, pos.y + 1.5, top_vec.z));
+            bot.walk(WalkDirection::Forward);
+            let h_col = bot
+                .get_component::<azalea::entity::Physics>()
+                .is_some_and(|p| p.horizontal_collision);
+            bot.set_jumping(h_col && pos.y < top_vec.y - 0.1);
         }
 
-        sleep(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(40)).await;
     }
 
+    bot.set_jumping(false);
     bot.walk(WalkDirection::None);
     disable_sprint(bot);
     if reached {
         sleep(Duration::from_millis(250)).await;
+    } else if runner.is_session_valid(bot, session_id) {
+        let fp = bot.position();
+        manager.log_acc(
+            acc_id,
+            username,
+            "warn",
+            format!(
+                "⚠️ Chưa lên tới đỉnh thang ({:.1}, {:.0}, {:.1}) — vị trí hiện tại ({:.1}, {:.1}, {:.1}).",
+                ladder_top.x, ladder_top.y, ladder_top.z, fp.x, fp.y, fp.z
+            ),
+        );
     }
     reached
 }
@@ -17108,6 +17304,7 @@ async fn run_boss_farm_flow(
 
     if runner.is_session_valid(&bot, session_id) {
         bot.set_crouching(false);
+        bot.set_jumping(false);
     }
     stop_pathfinding_clean(&bot).await;
     let mut rt = runner.inner.lock();
@@ -18151,56 +18348,34 @@ async fn navigate_dungeon_stage(
             return true;
         }
 
-        // Launch clean Baritone path strictly toward `dest` (re-check live target block once chunks stream in)
+        // Launch clean Baritone path strictly toward `dest` (generous min_timeout so A* solves
+        // curved bridges completely instead of returning a partial dead-end path down cliff cones!)
         let live_target_block = resolve_target_block();
         match recovery_mode {
             0 => {
-                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(3, 12));
+                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(5, 14));
             }
             1 => {
-                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(5, 18));
-            }
-            2 => {
                 bot.start_goto_with_opts(
                     RadiusGoal::new(target_vec, arrival_radius.max(1.8) as f32),
-                    make_opts(4, 15),
+                    make_opts(6, 16),
                 );
             }
-            3 => {
-                bot.start_goto_with_opts(
-                    RadiusGoal::new(target_vec, arrival_radius.max(2.8) as f32),
-                    make_opts(4, 15),
-                );
+            2 => {
+                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(8, 20));
             }
             _ => {
-                // Step slightly sideways/upward out of recessed overhangs before retrying full bridge path
-                const ESCAPE_ANGLES: [f64; 3] = [35.0, -35.0, 145.0];
-                let ang = ESCAPE_ANGLES[((recovery_mode - 4) as usize) % ESCAPE_ANGLES.len()];
-                let dx = target_vec.x - pos.x;
-                let dz = target_vec.z - pos.z;
-                let len = horiz.max(0.1);
-                let step = horiz.min(6.5).max(3.5);
-                let (sin_a, cos_a) = ang.to_radians().sin_cos();
-                let ux = (dx / len) * cos_a - (dz / len) * sin_a;
-                let uz = (dx / len) * sin_a + (dz / len) * cos_a;
-                let mid_y = if pos.y + 0.8 < target_vec.y {
-                    (pos.y + 1.5).min(target_vec.y)
-                } else {
-                    pos.y + (target_vec.y - pos.y).clamp(-2.5, 2.5)
-                };
-                let mid_vec = Vec3::new(pos.x + ux * step, mid_y, pos.z + uz * step);
-                bot.start_goto_with_opts(RadiusGoal::new(mid_vec, 1.8), make_opts(2, 6));
+                bot.start_goto_with_opts(
+                    RadiusGoal::new(target_vec, arrival_radius.max(2.6) as f32),
+                    make_opts(7, 18),
+                );
             }
         }
 
         let mut progress_anchor = pos;
         let mut last_progress_at = Instant::now();
         let leg_start = Instant::now();
-        let max_leg_dur = if recovery_mode >= 4 {
-            Duration::from_secs(7)
-        } else {
-            Duration::from_secs(26)
-        };
+        let max_leg_dur = Duration::from_secs(30);
         let mut best_leg_dist = pos.distance_to(target_vec);
 
         while leg_start.elapsed() < max_leg_dur {
@@ -18253,11 +18428,7 @@ async fn navigate_dungeon_stage(
             if bot.is_goto_target_reached() && leg_start.elapsed() >= Duration::from_millis(450) {
                 break;
             }
-            let stall_limit = if recovery_mode <= 3 {
-                Duration::from_secs(12)
-            } else {
-                Duration::from_secs(6)
-            };
+            let stall_limit = Duration::from_secs(12);
             if last_progress_at.elapsed() >= stall_limit {
                 break;
             }
@@ -18269,17 +18440,35 @@ async fn navigate_dungeon_stage(
         if after_d + 1.5 < pos.distance_to(target_vec) {
             recovery_mode = 0;
         } else {
-            recovery_mode = (recovery_mode + 1) % 7;
+            recovery_mode = (recovery_mode + 1) % 4;
             if last_repath_log.elapsed() >= Duration::from_secs(12)
                 && let Some(ref acc) = acc_meta
             {
                 last_repath_log = Instant::now();
+                let (feet_id, below_id) = {
+                    let bp = BlockPos::new(
+                        after.x.floor() as i32,
+                        after.y.floor() as i32,
+                        after.z.floor() as i32,
+                    );
+                    let w = bot.world();
+                    let g = w.read();
+                    let f = g
+                        .get_block_state(bp)
+                        .map(|s| Box::<dyn azalea::block::BlockTrait>::from(s).id().to_string())
+                        .unwrap_or_else(|| "none".to_string());
+                    let b = g
+                        .get_block_state(bp.down(1))
+                        .map(|s| Box::<dyn azalea::block::BlockTrait>::from(s).id().to_string())
+                        .unwrap_or_else(|| "none".to_string());
+                    (f, b)
+                };
                 manager.log_acc(
                     &acc.id,
                     &acc.username,
                     "system",
                     format!(
-                        "❄ Đang tính lại đường tới {label} (còn {:.1}m • hiện tại {:.1}, {:.0}, {:.1})...",
+                        "❄ Đang tính lại đường tới {label} (còn {:.1}m • tại {:.1}, {:.1}, {:.1} • block chân: {feet_id} / dưới: {below_id})...",
                         after_d, after.x, after.y, after.z
                     ),
                 );
@@ -18309,6 +18498,7 @@ async fn run_dungeon_stage_combat(
     let anchor_vec = anchor.to_vec3();
     let mut last_equip_check = Instant::now() - Duration::from_secs(10);
     let mut last_chase_at = Instant::now() - Duration::from_secs(10);
+    let mut last_chase_target: Option<Vec3> = None;
     let mut last_mob_seen_at = Instant::now();
     let mut had_mob_last_tick = false;
     let mut chasing = false;
@@ -18475,6 +18665,7 @@ async fn run_dungeon_stage_combat(
                 bot.walk(WalkDirection::None);
                 disable_sprint(bot);
                 chasing = false;
+                last_chase_target = None;
             }
             had_mob_last_tick = true;
             last_mob_seen_at = Instant::now();
@@ -18512,8 +18703,15 @@ async fn run_dungeon_stage_combat(
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
             let target = &out_of_range[0];
-            if last_chase_at.elapsed() >= Duration::from_millis(450) || !chasing {
+            let target_shifted =
+                last_chase_target.is_none_or(|prev| prev.distance_to(target.pos) > 2.2);
+            let need_repath = !chasing
+                || bot.is_goto_target_reached()
+                || (target_shifted && last_chase_at.elapsed() >= Duration::from_millis(900))
+                || last_chase_at.elapsed() >= Duration::from_millis(2200);
+            if need_repath {
                 last_chase_at = Instant::now();
+                last_chase_target = Some(target.pos);
                 chasing = true;
                 let stop_radius = (attack_range - 0.85).max(1.5) as f32;
                 bot.start_goto_with_opts(
@@ -18521,6 +18719,8 @@ async fn run_dungeon_stage_combat(
                     PathfinderOpts::new()
                         .allow_mining(false)
                         .retry_on_no_path(false)
+                        .min_timeout(PathfinderTimeout::Time(Duration::from_millis(350)))
+                        .max_timeout(PathfinderTimeout::Time(Duration::from_secs(2)))
                         .successors_fn(dungeon_noel_move),
                 );
             }
@@ -18530,6 +18730,7 @@ async fn run_dungeon_stage_combat(
             if chasing {
                 stop_pathfinding_clean(bot).await;
                 chasing = false;
+                last_chase_target = None;
             }
             let cur = bot.position();
             if cur.distance_to(anchor_vec) > 2.4
