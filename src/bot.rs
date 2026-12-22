@@ -17349,9 +17349,15 @@ async fn run_boss_farm_flow(
 // DUNGEON ENGINE: MAP NOEL (10 STAGES + PARKOUR + BOSS)
 // ============================================================================
 
+const NOEL_STAGE2_ENTRY_WAYPOINT: Coord = Coord {
+    x: 2069.271,
+    y: 60.0,
+    z: 14097.96,
+};
+
 const NOEL_STAGE_ANCHORS: [(u8, Coord, bool); 9] = [
     (1, Coord { x: 2028.4, y: 61.0, z: 14054.6 }, false),
-    (2, Coord { x: 2061.822, y: 60.0, z: 14108.62 }, false),
+    (2, Coord { x: 2063.79, y: 60.0, z: 14109.43 }, false),
     (3, Coord { x: 2030.44, y: 56.0, z: 14164.251 }, false),
     (4, Coord { x: 2073.565, y: 58.0, z: 14222.098 }, false),
     (5, Coord { x: 2138.132, y: 56.0, z: 14266.502 }, false),
@@ -18324,7 +18330,7 @@ fn dungeon_find_safe_direct_steer(
     }
     let bx = dx / hlen;
     let bz = dz / hlen;
-    const ANGLES: [f64; 7] = [0.0, 22.0, -22.0, 45.0, -45.0, 68.0, -68.0];
+    const ANGLES: [f64; 9] = [0.0, 20.0, -20.0, 42.0, -42.0, 65.0, -65.0, 90.0, -90.0];
     for ang in ANGLES {
         let (sin_a, cos_a) = ang.to_radians().sin_cos();
         let ux = bx * cos_a - bz * sin_a;
@@ -18566,29 +18572,33 @@ async fn navigate_dungeon_stage(
             return true;
         }
 
-        // Launch clean Baritone path strictly toward `dest` (generous min_timeout so A* solves
-        // curved bridges completely instead of returning a partial dead-end path down cliff cones!)
+        // Launch clean Baritone path strictly toward `dest` — keep `stall_limit` strictly GREATER than
+        // `min_timeout` so A* ALWAYS finishes computing and has 5+ full seconds to move before fallback!
         let live_target_block = resolve_target_block();
-        match recovery_mode {
+        let stall_limit = match recovery_mode {
             0 => {
-                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(5, 14));
+                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(2, 6));
+                Duration::from_secs(7)
             }
             1 => {
                 bot.start_goto_with_opts(
                     RadiusGoal::new(target_vec, arrival_radius.max(1.8) as f32),
-                    make_opts(6, 16),
+                    make_opts(3, 9),
                 );
+                Duration::from_secs(9)
             }
             2 => {
-                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(8, 20));
+                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(4, 12));
+                Duration::from_secs(11)
             }
             _ => {
                 bot.start_goto_with_opts(
                     RadiusGoal::new(target_vec, arrival_radius.max(2.6) as f32),
-                    make_opts(7, 18),
+                    make_opts(3, 10),
                 );
+                Duration::from_secs(9)
             }
-        }
+        };
 
         let mut progress_anchor = pos;
         let mut last_progress_at = Instant::now();
@@ -18646,7 +18656,6 @@ async fn navigate_dungeon_stage(
             if bot.is_goto_target_reached() && leg_start.elapsed() >= Duration::from_millis(450) {
                 break;
             }
-            let stall_limit = Duration::from_secs(5);
             if last_progress_at.elapsed() >= stall_limit {
                 break;
             }
@@ -19746,6 +19755,38 @@ async fn run_noel_dungeon_flow(
                 ),
             );
         } else {
+            // Stage 1 -> Stage 2: pass through the exact bridge-exit waypoint before walking to Stage 2 combat spot!
+            if stage == 2 && bot.position().distance_to(anchor.to_vec3()) > 4.0 {
+                let wp2 = shift_noel_coord(NOEL_STAGE2_ENTRY_WAYPOINT, inst_dx, inst_dz);
+                manager.log_acc(
+                    &acc_id,
+                    &username,
+                    "system",
+                    format!(
+                        "❄ Ải 2/10: đi qua điểm trung gian ({:.3}, {:.0}, {:.2}) rồi tiến vào điểm đánh quái Ải 2...",
+                        wp2.x, wp2.y, wp2.z
+                    ),
+                );
+                let reached_wp = navigate_dungeon_stage(
+                    &bot,
+                    &manager,
+                    &runner,
+                    session_id,
+                    stage,
+                    wp2,
+                    1.6,
+                    "điểm trung gian Ải 1 → Ải 2",
+                    false,
+                    false,
+                    &mut dungeon_last_skill_at,
+                    &mut dungeon_last_attack_at,
+                )
+                .await;
+                if !reached_wp {
+                    break;
+                }
+            }
+
             manager.log_acc(
                 &acc_id,
                 &username,
