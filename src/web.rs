@@ -19,7 +19,8 @@ use crate::{
     },
     bot::{
         AccountConfig, BossFarmStartReq, BossFarmStopReq, BotManager, BroadcastMsg,
-        CollectRequest, DropSlotReq, DungeonScanReq, DungeonStartReq, DungeonStopReq,
+        CollectRequest, DropSlotReq, DungeonClickReq, DungeonCloseReq, DungeonScanReq,
+        DungeonStartReq, DungeonStopReq,
         EnchantRunReq, FarmSettings, GlobalSettings, GuildRunReq, MapConfig, MineSettings,
         ReforgeRunReq, ScanCollectReq, TaskSettings,
     },
@@ -1105,6 +1106,20 @@ async fn handle_connection(stream: TcpStream, hub: Arc<AppHub>) -> std::io::Resu
                 Ok(gui) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "gui": gui })).await,
                 Err(err) => write_err(&mut stream, err).await,
             },
+            Err(err) => write_err(&mut stream, format!("JSON không hợp lệ: {err}")).await,
+        },
+        ("POST", "/api/dungeon/click") => match serde_json::from_slice::<DungeonClickReq>(&body) {
+            Ok(req) => match manager.click_dungeon_slot(req).await {
+                Ok(gui) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "gui": gui })).await,
+                Err(err) => write_err(&mut stream, err).await,
+            },
+            Err(err) => write_err(&mut stream, format!("JSON không hợp lệ: {err}")).await,
+        },
+        ("POST", "/api/dungeon/close") => match serde_json::from_slice::<DungeonCloseReq>(&body) {
+            Ok(req) => {
+                manager.close_dungeon_gui(&req.account_id);
+                write_json(&mut stream, "200 OK", &json!({ "ok": true })).await
+            }
             Err(err) => write_err(&mut stream, format!("JSON không hợp lệ: {err}")).await,
         },
         ("POST", "/api/dungeon/start") => match serde_json::from_slice::<DungeonStartReq>(&body) {
