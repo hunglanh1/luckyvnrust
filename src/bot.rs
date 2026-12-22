@@ -6487,23 +6487,51 @@ fn high_drop_is_reached(ctx: azalea::pathfinder::moves::IsReachedCtx) -> bool {
 
 fn is_closed_bottom_trapdoor(st: azalea::block::BlockState) -> bool {
     let kind = BlockKind::from(st);
-    azalea::registry::tags::blocks::TRAPDOORS.contains(&kind)
-        && st.property::<azalea::block::properties::Open>() == Some(false)
-        && st.property::<azalea::block::properties::TopBottom>()
-            == Some(azalea::block::properties::TopBottom::Bottom)
+    if !azalea::registry::tags::blocks::TRAPDOORS.contains(&kind) {
+        return false;
+    }
+    if st.property::<azalea::block::properties::Open>() != Some(false) {
+        return false;
+    }
+    match st.property::<azalea::block::properties::TopBottom>() {
+        Some(azalea::block::properties::TopBottom::Bottom) => true,
+        Some(azalea::block::properties::TopBottom::Top) => false,
+        None => !format!("{st:?}").contains("Top"),
+    }
+}
+
+fn is_dungeon_walkable_feet_state(st: azalea::block::BlockState) -> bool {
+    use azalea::physics::collision::BlockWithShape;
+    if is_closed_bottom_trapdoor(st) {
+        return true;
+    }
+    if BlockKind::from(st) == BlockKind::Snow && !st.is_collision_shape_full() {
+        return true;
+    }
+    if !st.is_collision_shape_full() {
+        let id = Box::<dyn azalea::block::BlockTrait>::from(st).id();
+        if id.ends_with("_carpet")
+            || id.ends_with("_pressure_plate")
+            || id.ends_with("rail")
+            || matches!(
+                id,
+                "daylight_detector" | "lily_pad" | "pink_petals" | "leaf_litter" | "wildflowers"
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_dungeon_feet_passable(
     world: &azalea::pathfinder::world::CachedWorld,
     rel: azalea::pathfinder::rel_block_pos::RelBlockPos,
 ) -> bool {
-    use azalea::physics::collision::BlockWithShape;
     if world.is_block_passable(rel) {
         return true;
     }
-    let st = world.get_block_state(rel);
-    (BlockKind::from(st) == BlockKind::Snow && !st.is_collision_shape_full())
-        || is_closed_bottom_trapdoor(st)
+    is_dungeon_walkable_feet_state(world.get_block_state(rel))
 }
 
 fn is_dungeon_floor_standable(
@@ -6542,13 +6570,10 @@ fn is_dungeon_node_standable(
         return is_dungeon_floor_standable(world, node.down(1));
     }
     let st = world.get_block_state(node);
-    let is_bottom_trapdoor = is_closed_bottom_trapdoor(st);
-    if is_bottom_trapdoor {
+    if is_closed_bottom_trapdoor(st) {
         return true;
     }
-    use azalea::physics::collision::BlockWithShape;
-    let is_partial_snow = BlockKind::from(st) == BlockKind::Snow && !st.is_collision_shape_full();
-    if !is_partial_snow {
+    if !is_dungeon_walkable_feet_state(st) {
         return false;
     }
     is_dungeon_floor_standable(world, node.down(1)) && world.is_block_passable(node.up(2))
@@ -18231,6 +18256,199 @@ fn dungeon_travel_self_defense(
     }
 }
 
+/// Probes loaded blocks 0.80m and 1.55m ahead along `(ux, uz)` to verify safe walkable ground
+/// (solid blocks, slabs, stairs, closed trapdoors, snow layers) and open headroom with NO cliff drop.
+/// Returns `Some(need_jump)` if safe to walk, or `None` if blocked by a wall or deep drop.
+fn dungeon_probe_safe_step(
+    bot: &Client,
+    pos: Vec3,
+    ux: f64,
+    uz: f64,
+    allow_high_drop: bool,
+) -> Option<bool> {
+    use azalea::physics::collision::BlockWithShape;
+    let world = bot.world();
+    let guard = world.read();
+    let base_y = pos.y.floor() as i32;
+    let max_drop = if allow_high_drop { 6 } else { 2 };
+
+    let column_walkable_y = |bx: i32, bz: i32, ref_y: i32| -> Option<i32> {
+        for y in ((ref_y - max_drop)..=(ref_y + 1)).rev() {
+            let st_feet = guard.get_block_state(BlockPos::new(bx, y, bz))?;
+            let st_head = guard.get_block_state(BlockPos::new(bx, y + 1, bz))?;
+            if !is_dry_passable_state(st_head) {
+                continue;
+            }
+            let feet_ok =
+                is_dry_passable_state(st_feet) || is_dungeon_walkable_feet_state(st_feet);
+            if !feet_ok {
+                continue;
+            }
+            let floor_ok = is_closed_bottom_trapdoor(st_feet)
+                || guard.get_block_state(BlockPos::new(bx, y - 1, bz)).is_some_and(|sb| {
+                    azalea::pathfinder::world::is_block_state_standable(sb)
+                        || sb.is_collision_shape_full()
+                        || BlockKind::from(sb) == BlockKind::Snow
+                        || is_closed_bottom_trapdoor(sb)
+                });
+            if floor_ok {
+                return Some(y);
+            }
+        }
+        None
+    };
+
+    let x1 = (pos.x + ux * 0.80).floor() as i32;
+    let z1 = (pos.z + uz * 0.80).floor() as i32;
+    let y1 = column_walkable_y(x1, z1, base_y)?;
+
+    let x2 = (pos.x + ux * 1.55).floor() as i32;
+    let z2 = (pos.z + uz * 1.55).floor() as i32;
+    let _y2 = column_walkable_y(x2, z2, y1)?;
+
+    Some(y1 > base_y)
+}
+
+/// Finds the closest cliff-safe steering vector `(steer_x, steer_z, need_jump)` toward `dest_vec`.
+fn dungeon_find_safe_direct_steer(
+    bot: &Client,
+    pos: Vec3,
+    dest_vec: Vec3,
+    allow_high_drop: bool,
+) -> Option<(f64, f64, bool)> {
+    let dx = dest_vec.x - pos.x;
+    let dz = dest_vec.z - pos.z;
+    let hlen = (dx * dx + dz * dz).sqrt();
+    if hlen < 0.05 {
+        return None;
+    }
+    let bx = dx / hlen;
+    let bz = dz / hlen;
+    const ANGLES: [f64; 7] = [0.0, 22.0, -22.0, 45.0, -45.0, 68.0, -68.0];
+    for ang in ANGLES {
+        let (sin_a, cos_a) = ang.to_radians().sin_cos();
+        let ux = bx * cos_a - bz * sin_a;
+        let uz = bx * sin_a + bz * cos_a;
+        if let Some(need_jump) = dungeon_probe_safe_step(bot, pos, ux, uz, allow_high_drop) {
+            return Some((ux, uz, need_jump));
+        }
+    }
+    None
+}
+
+enum DungeonDirectWalkOutcome {
+    Reached,
+    Advanced,
+    Blocked,
+    Cancelled,
+}
+
+/// Cliff-safe direct-walk fallback used whenever Baritone stalls or fails on special Dungeon tiles
+/// (bamboo trapdoors, snow layers, petals, slabs): verifies solid ground 0.80m & 1.55m ahead before
+/// every step so the bot NEVER walks off a cliff, while aggressively advancing across flat snow/bridges!
+#[allow(clippy::too_many_arguments)]
+async fn dungeon_safe_direct_walk_leg(
+    bot: &Client,
+    manager: &Arc<BotManager>,
+    runner: &Arc<AccountRunner>,
+    session_id: u64,
+    current_stage: u8,
+    target_vec: Vec3,
+    arrival_radius: f64,
+    allow_high_drop: bool,
+    is_boss_stage: bool,
+    max_duration: Duration,
+    last_skill_at: &mut Instant,
+    last_attack_at: &mut Instant,
+) -> DungeonDirectWalkOutcome {
+    stop_pathfinding_clean(bot).await;
+    let start_pos = bot.position();
+    let start_dist = start_pos.distance_to(target_vec);
+    let started = Instant::now();
+    let mut last_move_pos = start_pos;
+    let mut last_move_at = Instant::now();
+    let mut had_recent_mob = false;
+
+    while started.elapsed() < max_duration {
+        if !runner.is_session_valid(bot, session_id)
+            || runner.is_task_cancelled()
+            || !is_currently_in_noel_dungeon(bot, runner)
+        {
+            bot.walk(WalkDirection::None);
+            disable_sprint(bot);
+            return DungeonDirectWalkOutcome::Cancelled;
+        }
+        let is_dead = bot.get_component::<Dead>().is_some()
+            || bot.get_component::<Health>().is_some_and(|h| *h <= 0.0);
+        if is_dead {
+            bot.walk(WalkDirection::None);
+            disable_sprint(bot);
+            return DungeonDirectWalkOutcome::Blocked;
+        }
+        let (hs, hc) = {
+            let rt = runner.inner.lock();
+            (rt.dungeon_stage.unwrap_or(current_stage), rt.dungeon_completed)
+        };
+        if hc || (!is_boss_stage && hs > current_stage) {
+            bot.walk(WalkDirection::None);
+            disable_sprint(bot);
+            return DungeonDirectWalkOutcome::Reached;
+        }
+
+        let pos = bot.position();
+        let cur_h = ((pos.x - target_vec.x).powi(2) + (pos.z - target_vec.z).powi(2)).sqrt();
+        let cur_dy = (pos.y - target_vec.y).abs();
+        if cur_h <= arrival_radius && cur_dy <= 2.4 {
+            bot.walk(WalkDirection::None);
+            disable_sprint(bot);
+            return DungeonDirectWalkOutcome::Reached;
+        }
+
+        let farm = manager.get_settings().farm;
+        dungeon_travel_self_defense(bot, &farm, last_skill_at, last_attack_at, &mut had_recent_mob);
+
+        if pos.distance_to(last_move_pos) >= 0.35 {
+            last_move_pos = pos;
+            last_move_at = Instant::now();
+        } else if last_move_at.elapsed() >= Duration::from_millis(1200) {
+            break;
+        }
+
+        let Some((ux, uz, need_jump)) =
+            dungeon_find_safe_direct_steer(bot, pos, target_vec, allow_high_drop)
+        else {
+            break;
+        };
+
+        bot.look_at(Vec3::new(pos.x + ux * 3.0, pos.y + 1.5, pos.z + uz * 3.0));
+        if cur_h > 3.2 && !need_jump {
+            bot.sprint(SprintDirection::Forward);
+        } else {
+            disable_sprint(bot);
+            bot.walk(WalkDirection::Forward);
+        }
+
+        let (on_ground, h_col) = bot
+            .get_component::<azalea::entity::Physics>()
+            .map(|p| (p.on_ground(), p.horizontal_collision))
+            .unwrap_or((false, false));
+        if on_ground && (need_jump || h_col) {
+            bot.jump();
+        }
+
+        sleep(Duration::from_millis(45)).await;
+    }
+
+    bot.walk(WalkDirection::None);
+    disable_sprint(bot);
+    let end_dist = bot.position().distance_to(target_vec);
+    if end_dist + 1.2 < start_dist {
+        DungeonDirectWalkOutcome::Advanced
+    } else {
+        DungeonDirectWalkOutcome::Blocked
+    }
+}
+
 /// Precision Dungeon stage navigator (replaces generic 36m lateral-escape pathing!):
 /// - Keeps `view_distance = 10` (160m) so entire 50-80m bridges/stairs stay loaded
 /// - NEVER does 36m sideways escapes or Y-ignoring XZGoal that drop off narrow Dungeon stairs
@@ -18428,7 +18646,7 @@ async fn navigate_dungeon_stage(
             if bot.is_goto_target_reached() && leg_start.elapsed() >= Duration::from_millis(450) {
                 break;
             }
-            let stall_limit = Duration::from_secs(12);
+            let stall_limit = Duration::from_secs(5);
             if last_progress_at.elapsed() >= stall_limit {
                 break;
             }
@@ -18440,38 +18658,69 @@ async fn navigate_dungeon_stage(
         if after_d + 1.5 < pos.distance_to(target_vec) {
             recovery_mode = 0;
         } else {
-            recovery_mode = (recovery_mode + 1) % 4;
-            if last_repath_log.elapsed() >= Duration::from_secs(12)
+            if last_repath_log.elapsed() >= Duration::from_secs(10)
                 && let Some(ref acc) = acc_meta
             {
                 last_repath_log = Instant::now();
-                let (feet_id, below_id) = {
+                let (feet_dbg, below_dbg, ahead_dbg) = {
                     let bp = BlockPos::new(
                         after.x.floor() as i32,
                         after.y.floor() as i32,
                         after.z.floor() as i32,
                     );
+                    let dx = target_vec.x - after.x;
+                    let dz = target_vec.z - after.z;
+                    let hlen = (dx * dx + dz * dz).sqrt().max(0.1);
+                    let ahead_bp = BlockPos::new(
+                        (after.x + (dx / hlen) * 1.0).floor() as i32,
+                        after.y.floor() as i32,
+                        (after.z + (dz / hlen) * 1.0).floor() as i32,
+                    );
                     let w = bot.world();
                     let g = w.read();
-                    let f = g
-                        .get_block_state(bp)
-                        .map(|s| Box::<dyn azalea::block::BlockTrait>::from(s).id().to_string())
-                        .unwrap_or_else(|| "none".to_string());
-                    let b = g
-                        .get_block_state(bp.down(1))
-                        .map(|s| Box::<dyn azalea::block::BlockTrait>::from(s).id().to_string())
-                        .unwrap_or_else(|| "none".to_string());
-                    (f, b)
+                    let fmt_st = |b: BlockPos| {
+                        g.get_block_state(b)
+                            .map(|s| format!("{s:?}"))
+                            .unwrap_or_else(|| "none".to_string())
+                    };
+                    (fmt_st(bp), fmt_st(bp.down(1)), fmt_st(ahead_bp))
                 };
                 manager.log_acc(
                     &acc.id,
                     &acc.username,
                     "system",
                     format!(
-                        "❄ Đang tính lại đường tới {label} (còn {:.1}m • tại {:.1}, {:.1}, {:.1} • block chân: {feet_id} / dưới: {below_id})...",
+                        "❄ Kẹt đường tới {label} (còn {:.1}m • tại {:.1}, {:.2}, {:.1} • chân: {feet_dbg} | dưới: {below_dbg} | trước: {ahead_dbg}) — chuyển đi trực tiếp an toàn!",
                         after_d, after.x, after.y, after.z
                     ),
                 );
+            }
+
+            // Immediately try cliff-safe direct walk across snow/trapdoors toward `target_vec`!
+            match dungeon_safe_direct_walk_leg(
+                bot,
+                manager,
+                runner,
+                session_id,
+                current_stage,
+                target_vec,
+                arrival_radius,
+                allow_high_drop,
+                is_boss_stage,
+                Duration::from_secs(4),
+                last_skill_at,
+                last_attack_at,
+            )
+            .await
+            {
+                DungeonDirectWalkOutcome::Reached => return true,
+                DungeonDirectWalkOutcome::Cancelled => return false,
+                DungeonDirectWalkOutcome::Advanced => {
+                    recovery_mode = 0;
+                }
+                DungeonDirectWalkOutcome::Blocked => {
+                    recovery_mode = (recovery_mode + 1) % 4;
+                }
             }
         }
         sleep(Duration::from_millis(120)).await;
@@ -18499,6 +18748,8 @@ async fn run_dungeon_stage_combat(
     let mut last_equip_check = Instant::now() - Duration::from_secs(10);
     let mut last_chase_at = Instant::now() - Duration::from_secs(10);
     let mut last_chase_target: Option<Vec3> = None;
+    let mut chase_progress_pos = bot.position();
+    let mut chase_progress_at = Instant::now();
     let mut last_mob_seen_at = Instant::now();
     let mut had_mob_last_tick = false;
     let mut chasing = false;
@@ -18703,26 +18954,60 @@ async fn run_dungeon_stage_combat(
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
             let target = &out_of_range[0];
-            let target_shifted =
-                last_chase_target.is_none_or(|prev| prev.distance_to(target.pos) > 2.2);
-            let need_repath = !chasing
-                || bot.is_goto_target_reached()
-                || (target_shifted && last_chase_at.elapsed() >= Duration::from_millis(900))
-                || last_chase_at.elapsed() >= Duration::from_millis(2200);
-            if need_repath {
-                last_chase_at = Instant::now();
-                last_chase_target = Some(target.pos);
-                chasing = true;
-                let stop_radius = (attack_range - 0.85).max(1.5) as f32;
-                bot.start_goto_with_opts(
-                    RadiusGoal::new(target.pos, stop_radius),
-                    PathfinderOpts::new()
-                        .allow_mining(false)
-                        .retry_on_no_path(false)
-                        .min_timeout(PathfinderTimeout::Time(Duration::from_millis(350)))
-                        .max_timeout(PathfinderTimeout::Time(Duration::from_secs(2)))
-                        .successors_fn(dungeon_noel_move),
-                );
+            if bot_pos.distance_to(chase_progress_pos) >= 0.55 {
+                chase_progress_pos = bot_pos;
+                chase_progress_at = Instant::now();
+            }
+            let chase_stalled = chasing
+                && chase_progress_at.elapsed() >= Duration::from_millis(1300)
+                && (bot.is_goto_target_reached()
+                    || chase_progress_at.elapsed() >= Duration::from_millis(2200));
+            if chase_stalled {
+                chasing = false;
+                last_chase_target = None;
+                let _ = dungeon_safe_direct_walk_leg(
+                    bot,
+                    manager,
+                    runner,
+                    session_id,
+                    current_stage,
+                    target.pos,
+                    (attack_range - 0.6).max(1.8),
+                    allow_high_drop,
+                    is_boss_stage,
+                    Duration::from_millis(1600),
+                    last_skill_at,
+                    last_attack_at,
+                )
+                .await;
+                chase_progress_pos = bot.position();
+                chase_progress_at = Instant::now();
+            } else {
+                let target_shifted =
+                    last_chase_target.is_none_or(|prev| prev.distance_to(target.pos) > 2.2);
+                let need_repath = !chasing
+                    || bot.is_goto_target_reached()
+                    || (target_shifted && last_chase_at.elapsed() >= Duration::from_millis(900))
+                    || last_chase_at.elapsed() >= Duration::from_millis(2200);
+                if need_repath {
+                    last_chase_at = Instant::now();
+                    last_chase_target = Some(target.pos);
+                    if !chasing {
+                        chase_progress_pos = bot_pos;
+                        chase_progress_at = Instant::now();
+                    }
+                    chasing = true;
+                    let stop_radius = (attack_range - 0.85).max(1.5) as f32;
+                    bot.start_goto_with_opts(
+                        RadiusGoal::new(target.pos, stop_radius),
+                        PathfinderOpts::new()
+                            .allow_mining(false)
+                            .retry_on_no_path(false)
+                            .min_timeout(PathfinderTimeout::Time(Duration::from_millis(350)))
+                            .max_timeout(PathfinderTimeout::Time(Duration::from_secs(2)))
+                            .successors_fn(dungeon_noel_move),
+                    );
+                }
             }
             loop_delay = Duration::from_millis(75);
         } else {
