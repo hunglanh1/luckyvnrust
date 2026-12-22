@@ -6485,6 +6485,14 @@ fn high_drop_is_reached(ctx: azalea::pathfinder::moves::IsReachedCtx) -> bool {
     on_ground && horiz <= 1.8 && (pos.y - target.y as f64).abs() <= 1.2
 }
 
+fn is_closed_bottom_trapdoor(st: azalea::block::BlockState) -> bool {
+    let kind = BlockKind::from(st);
+    azalea::registry::tags::blocks::TRAPDOORS.contains(&kind)
+        && st.property::<azalea::block::properties::Open>() == Some(false)
+        && st.property::<azalea::block::properties::TopBottom>()
+            == Some(azalea::block::properties::TopBottom::Bottom)
+}
+
 fn is_dungeon_feet_passable(
     world: &azalea::pathfinder::world::CachedWorld,
     rel: azalea::pathfinder::rel_block_pos::RelBlockPos,
@@ -6494,7 +6502,8 @@ fn is_dungeon_feet_passable(
         return true;
     }
     let st = world.get_block_state(rel);
-    BlockKind::from(st) == BlockKind::Snow && !st.is_collision_shape_full()
+    (BlockKind::from(st) == BlockKind::Snow && !st.is_collision_shape_full())
+        || is_closed_bottom_trapdoor(st)
 }
 
 fn is_dungeon_floor_standable(
@@ -6502,18 +6511,27 @@ fn is_dungeon_floor_standable(
     rel: azalea::pathfinder::rel_block_pos::RelBlockPos,
 ) -> bool {
     use azalea::physics::collision::BlockWithShape;
-    if world.is_block_standable(rel) || world.is_block_carpet(rel) {
-        return true;
-    }
     let st = world.get_block_state(rel);
-    BlockKind::from(st) == BlockKind::Snow || st.is_collision_shape_full()
+    // Closed bottom trapdoors (0.1875m) & non-full snow layers have their true standing node at `rel` itself,
+    // NEVER `rel.up(1)` (which previously created phantom mid-air nodes 1 block above every snow layer & trapdoor!).
+    if is_closed_bottom_trapdoor(st) {
+        return false;
+    }
+    if BlockKind::from(st) == BlockKind::Snow && !st.is_collision_shape_full() {
+        return false;
+    }
+    world.is_block_standable(rel)
+        || world.is_block_carpet(rel)
+        || st.is_collision_shape_full()
 }
 
 fn is_dungeon_node_standable(
     world: &azalea::pathfinder::world::CachedWorld,
     node: azalea::pathfinder::rel_block_pos::RelBlockPos,
 ) -> bool {
-    if !is_dungeon_floor_standable(world, node.down(1)) {
+    let st = world.get_block_state(node);
+    let is_bottom_trapdoor = is_closed_bottom_trapdoor(st);
+    if !is_bottom_trapdoor && !is_dungeon_floor_standable(world, node.down(1)) {
         return false;
     }
     if !is_dungeon_feet_passable(world, node) {
@@ -6522,8 +6540,12 @@ fn is_dungeon_node_standable(
     if !world.is_block_passable(node.up(1)) {
         return false;
     }
-    // Non-empty snow layers (layers 2..=7) raise feet slightly -> verify extra headroom
-    if !world.is_block_passable(node) && !world.is_block_passable(node.up(2)) {
+    // Multi-layer snow (2..=7) raises feet slightly -> check extra headroom;
+    // closed bottom trapdoor (0.1875 + 1.80 = 1.9875 < 2.0) fits cleanly under `node.up(2)`.
+    if !is_bottom_trapdoor
+        && !world.is_block_passable(node)
+        && !world.is_block_passable(node.up(2))
+    {
         return false;
     }
     true
@@ -6533,7 +6555,12 @@ fn execute_dungeon_walk_move(mut ctx: azalea::pathfinder::moves::ExecuteCtx) {
     let center = ctx.target.center();
     ctx.look_at(center);
     ctx.jump_if_in_water();
-    ctx.sprint(SprintDirection::Forward);
+    if ctx.target.y < ctx.start.y {
+        // Walk steadily when stepping down onto lower bridge tiles / ledges to avoid overshooting off the edge
+        ctx.walk(WalkDirection::Forward);
+    } else {
+        ctx.sprint(SprintDirection::Forward);
+    }
     if ctx.physics.horizontal_collision && ctx.physics.on_ground() {
         ctx.jump();
     }
@@ -6546,7 +6573,10 @@ fn execute_dungeon_ascend_move(mut ctx: azalea::pathfinder::moves::ExecuteCtx) {
     ctx.jump_if_in_water();
     let horiz =
         ((ctx.position.x - center.x).powi(2) + (ctx.position.z - center.z).powi(2)).sqrt();
-    if ctx.physics.on_ground() && (horiz <= 1.45 || ctx.physics.horizontal_collision) {
+    if ctx.physics.on_ground()
+        && ctx.position.y < ctx.target.y as f64 - 0.15
+        && (horiz <= 1.35 || ctx.physics.horizontal_collision)
+    {
         ctx.jump();
     }
 }
@@ -6562,14 +6592,16 @@ fn dungeon_move_is_reached(ctx: azalea::pathfinder::moves::IsReachedCtx) -> bool
     let horiz = ((pos.x - tc.x).powi(2) + (pos.z - tc.z).powi(2)).sqrt();
     horiz <= 0.55
         && pos.y >= target.y as f64 - 0.55
-        && pos.y <= target.y as f64 + 0.70
+        && pos.y <= target.y as f64 + 0.78
         && on_ground
 }
 
 /// Dungeon Noel successor function:
-/// Preserves 100% of native Azalea `default_move` AND adds seamless traversal across
-/// multi-layer snow (`BlockKind::Snow` layers 2..=7), wood logs (`birch_log`, etc.), slabs,
-/// stairs, and carpets (including ascending +1 from snow/slabs/carpets onto wood blocks!).
+/// Preserves native Azalea `default_move` (minus broken `bottom_trapdoor.up(1)` edges where
+/// `player_pos_to_block_pos` disagrees by 1 block!) AND adds seamless traversal across:
+/// - closed bottom trapdoor bridges (`bamboo_trapdoor`, `oak_trapdoor`, etc. at their true Y!)
+/// - multi-layer snow (`BlockKind::Snow` layers 2..=7) without phantom mid-air nodes above 1-layer snow
+/// - wood logs, slabs, stairs, and carpets (including ascending +1 from snow/slabs/trapdoors)
 fn dungeon_noel_move(
     ctx: &mut azalea::pathfinder::moves::PathfinderCtx,
     pos: azalea::pathfinder::rel_block_pos::RelBlockPos,
@@ -6577,15 +6609,37 @@ fn dungeon_noel_move(
     let edges_before = ctx.edges.len();
     azalea::pathfinder::moves::default_move(ctx, pos);
 
+    // Strip bogus `default_move` edges targeting `closed_bottom_trapdoor.up(1)` —
+    // standing on a closed bottom trapdoor gives `pos.y = y + 0.1875`, whose `player_pos_to_block_pos`
+    // is `y` (NEVER `y + 1`), causing `default_is_reached` to fail forever and knock bots off bridges!
+    {
+        let world = ctx.world;
+        let mut write_idx = edges_before;
+        for read_idx in edges_before..ctx.edges.len() {
+            let t = ctx.edges[read_idx].movement.target;
+            if !is_closed_bottom_trapdoor(world.get_block_state(t.down(1))) {
+                if write_idx != read_idx {
+                    ctx.edges.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
+            }
+        }
+        ctx.edges.truncate(write_idx);
+    }
+
     const CARDINALS: [(i16, i16); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)];
     const DIAGONALS: [(i16, i16); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
     let below_is_solid = ctx.world.is_block_solid(pos.down(1));
+    let standing_in_special = !ctx.world.is_block_passable(pos) || !below_is_solid;
     let can_headroom_jump = ctx.world.is_block_passable(pos.up(2));
 
     for (dx, dz) in CARDINALS {
-        // 1. Same-level walk onto snow layers (2..=7) / non-standard walkable tiles
+        // 1. Same-level walk onto closed bottom trapdoor bridges / snow layers (2..=7) / special walkable tiles
         let flat = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx, 0, dz);
-        if !ctx.world.is_standable(flat) && is_dungeon_node_standable(ctx.world, flat) {
+        let already_has_flat = ctx.edges[edges_before..]
+            .iter()
+            .any(|e| e.movement.target == flat);
+        if !already_has_flat && is_dungeon_node_standable(ctx.world, flat) {
             ctx.edges.push(azalea::pathfinder::astar::Edge {
                 movement: azalea::pathfinder::astar::Movement {
                     target: flat,
@@ -6594,14 +6648,18 @@ fn dungeon_noel_move(
                         is_reached: &dungeon_move_is_reached,
                     },
                 },
-                cost: azalea::pathfinder::costs::SPRINT_ONE_BLOCK_COST + 0.15,
+                cost: azalea::pathfinder::costs::SPRINT_ONE_BLOCK_COST + 0.12,
             });
         }
 
-        // 2. Ascend +1 onto wood logs / snow / slabs / stairs from ANY standable floor (including snow & slabs!)
+        // 2. Ascend +1 onto bridge trapdoors / wood logs / snow / slabs / stairs from ANY standable floor
         if can_headroom_jump {
             let up1 = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx, 1, dz);
-            if (!below_is_solid || !ctx.world.is_standable(up1))
+            let already_has_up1 = ctx.edges[edges_before..]
+                .iter()
+                .any(|e| e.movement.target == up1);
+            if !already_has_up1
+                && (standing_in_special || !ctx.world.is_standable(up1))
                 && is_dungeon_node_standable(ctx.world, up1)
             {
                 let cost = azalea::pathfinder::costs::SPRINT_ONE_BLOCK_COST
@@ -6621,41 +6679,49 @@ fn dungeon_noel_move(
             }
         }
 
-        // 3. Descend 1..=3 blocks onto snow layers (2..=7) / logs / slabs
-        if is_dungeon_feet_passable(ctx.world, flat) && ctx.world.is_block_passable(flat.up(1)) {
+        // 3. Descend 1..=3 blocks ONLY through truly passable air `flat` onto trapdoors / snow / logs / slabs
+        if ctx.world.is_block_passable(flat) && ctx.world.is_block_passable(flat.up(1)) {
             for drop_d in 1i32..=3 {
                 let land = flat.down(drop_d);
-                if !ctx.world.is_standable(land) && is_dungeon_node_standable(ctx.world, land) {
-                    let fall_cost = azalea::pathfinder::costs::FALL_N_BLOCKS_COST
-                        .get(drop_d as usize)
-                        .copied()
-                        .unwrap_or(4.0);
-                    let cost = azalea::pathfinder::costs::WALK_OFF_BLOCK_COST
-                        + fall_cost.max(azalea::pathfinder::costs::CENTER_AFTER_FALL_COST)
-                        + 0.2;
-                    ctx.edges.push(azalea::pathfinder::astar::Edge {
-                        movement: azalea::pathfinder::astar::Movement {
-                            target: land,
-                            data: azalea::pathfinder::moves::MoveData {
-                                execute: &execute_dungeon_walk_move,
-                                is_reached: &dungeon_move_is_reached,
+                if is_dungeon_node_standable(ctx.world, land) {
+                    let already_has_land = ctx.edges[edges_before..]
+                        .iter()
+                        .any(|e| e.movement.target == land);
+                    if !already_has_land {
+                        let fall_cost = azalea::pathfinder::costs::FALL_N_BLOCKS_COST
+                            .get(drop_d as usize)
+                            .copied()
+                            .unwrap_or(4.0);
+                        let cost = azalea::pathfinder::costs::WALK_OFF_BLOCK_COST
+                            + fall_cost.max(azalea::pathfinder::costs::CENTER_AFTER_FALL_COST)
+                            + 0.2;
+                        ctx.edges.push(azalea::pathfinder::astar::Edge {
+                            movement: azalea::pathfinder::astar::Movement {
+                                target: land,
+                                data: azalea::pathfinder::moves::MoveData {
+                                    execute: &execute_dungeon_walk_move,
+                                    is_reached: &dungeon_move_is_reached,
+                                },
                             },
-                        },
-                        cost,
-                    });
+                            cost,
+                        });
+                    }
                     break;
                 }
-                if !is_dungeon_feet_passable(ctx.world, land) {
+                if !ctx.world.is_block_passable(land) {
                     break;
                 }
             }
         }
     }
 
-    // 4. Diagonal walk across snow layers / wood frames (ensuring both side corners are passable)
+    // 4. Diagonal walk across closed bottom trapdoors / snow layers / wood frames (ensuring both corners clear)
     for (dx, dz) in DIAGONALS {
         let diag = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx, 0, dz);
-        if ctx.world.is_standable(diag) || !is_dungeon_node_standable(ctx.world, diag) {
+        let already_has_diag = ctx.edges[edges_before..]
+            .iter()
+            .any(|e| e.movement.target == diag);
+        if already_has_diag || !is_dungeon_node_standable(ctx.world, diag) {
             continue;
         }
         let side_x = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx, 0, 0);
@@ -6679,8 +6745,8 @@ fn dungeon_noel_move(
         }
     }
 
-    // 5. Mild cliff-rim penalty so Baritone prefers walking inside safe meadows/paths
-    //    instead of hugging 1-block-wide cliff ledges overlooking deep drops (still crosses narrow bridges).
+    // 5. Mild cliff-rim penalty so Baritone prefers the safe center lane of bridges & meadows
+    //    instead of hugging outer cliff ledges overlooking deep drops.
     let world = ctx.world;
     for edge in &mut ctx.edges[edges_before..] {
         let t = edge.movement.target;
@@ -14954,6 +15020,105 @@ fn clean_hologram_text(raw: &str) -> String {
     normalize_mc_font(&out).trim().to_string()
 }
 
+/// Parses a Boss hologram countdown string (e.g. `"1m 12s"`, `"59s"`, `"01:00"`,
+/// `"Hồi sinh: 2 phút 15 giây"`, `"1p 00s"`) into remaining seconds.
+fn parse_boss_countdown_secs(text: &str) -> Option<u64> {
+    let lc = text.to_lowercase();
+
+    // 1. Check colon time formats first: "hh:mm:ss" or "mm:ss"
+    let bytes = lc.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b':') {
+                i += 1;
+            }
+            let tok = &lc[start..i];
+            if tok.contains(':') {
+                let parts: Vec<&str> = tok.split(':').filter(|p| !p.is_empty()).collect();
+                if parts.len() == 2
+                    && let (Ok(m), Ok(s)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>())
+                {
+                    return Some(m.saturating_mul(60).saturating_add(s));
+                }
+                if parts.len() == 3
+                    && let (Ok(h), Ok(m), Ok(s)) = (
+                        parts[0].parse::<u64>(),
+                        parts[1].parse::<u64>(),
+                        parts[2].parse::<u64>(),
+                    )
+                {
+                    return Some(
+                        h.saturating_mul(3600)
+                            .saturating_add(m.saturating_mul(60))
+                            .saturating_add(s),
+                    );
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    // 2. Scan "<number><optional space><unit>" tokens (hours / minutes / seconds)
+    let mut total_secs: u64 = 0;
+    let mut matched_any = false;
+    let chars: Vec<(usize, char)> = lc.char_indices().collect();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        if chars[idx].1.is_ascii_digit() {
+            let num_start = chars[idx].0;
+            while idx < chars.len() && chars[idx].1.is_ascii_digit() {
+                idx += 1;
+            }
+            let num_end = if idx < chars.len() {
+                chars[idx].0
+            } else {
+                lc.len()
+            };
+            let Ok(val) = lc[num_start..num_end].parse::<u64>() else {
+                continue;
+            };
+            while idx < chars.len() && chars[idx].1.is_whitespace() {
+                idx += 1;
+            }
+            let unit_start = if idx < chars.len() {
+                chars[idx].0
+            } else {
+                lc.len()
+            };
+            while idx < chars.len() && chars[idx].1.is_alphabetic() {
+                idx += 1;
+            }
+            let unit_end = if idx < chars.len() {
+                chars[idx].0
+            } else {
+                lc.len()
+            };
+            let unit = &lc[unit_start..unit_end];
+            match unit {
+                "h" | "hr" | "hrs" | "hour" | "hours" | "giờ" | "gio" | "g" => {
+                    total_secs = total_secs.saturating_add(val.saturating_mul(3600));
+                    matched_any = true;
+                }
+                "m" | "min" | "mins" | "minute" | "minutes" | "phút" | "phut" | "p" => {
+                    total_secs = total_secs.saturating_add(val.saturating_mul(60));
+                    matched_any = true;
+                }
+                "s" | "sec" | "secs" | "second" | "seconds" | "giây" | "giay" => {
+                    total_secs = total_secs.saturating_add(val);
+                    matched_any = true;
+                }
+                _ => {}
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    if matched_any { Some(total_secs) } else { None }
+}
+
 /// Scans floating holograms (`TextDisplay` via `EntityText` AND `ArmorStand` via `EntityCustomName`)
 /// around the Boss beacon (`<= 14m` from `anchor`) to detect:
 /// - `Ready`: hologram shows `"Sẵn sàng"` (time to jump and spawn the Boss!)
@@ -14971,7 +15136,8 @@ fn scan_boss_spawn_hologram(bot: &Client, anchor: Vec3) -> BossHologramStatus {
         Option<&EntityCustomName>,
     )>();
 
-    let mut countdown_found: Option<String> = None;
+    let mut parsed_countdown_found: Option<String> = None;
+    let mut fallback_countdown_found: Option<String> = None;
     for (world, pos, text_opt, custom_name_opt) in q.iter(&ecs) {
         if world != &my_world {
             continue;
@@ -15004,6 +15170,12 @@ fn scan_boss_spawn_hologram(bot: &Client, anchor: Vec3) -> BossHologramStatus {
             {
                 return BossHologramStatus::Ready(clean);
             }
+            if parse_boss_countdown_secs(&clean).is_some() {
+                if parsed_countdown_found.is_none() {
+                    parsed_countdown_found = Some(clean);
+                }
+                continue;
+            }
             let has_digit = lc.chars().any(|c| c.is_ascii_digit());
             let has_time_unit = lc.contains('m')
                 || lc.contains('s')
@@ -15012,13 +15184,13 @@ fn scan_boss_spawn_hologram(bot: &Client, anchor: Vec3) -> BossHologramStatus {
                 || lc.contains("phut")
                 || lc.contains("giây")
                 || lc.contains("giay");
-            if has_digit && has_time_unit && countdown_found.is_none() {
-                countdown_found = Some(clean);
+            if has_digit && has_time_unit && fallback_countdown_found.is_none() {
+                fallback_countdown_found = Some(clean);
             }
         }
     }
 
-    match countdown_found {
+    match parsed_countdown_found.or(fallback_countdown_found) {
         Some(t) => BossHologramStatus::Countdown(t),
         None => BossHologramStatus::Unknown,
     }
@@ -16047,8 +16219,6 @@ async fn run_boss_farm_flow(
     let is_multi = routes.len() > 1;
     let mut route_idx = start_idx % routes.len();
     let mut rotated_from_prev = false;
-    let mut lap_engaged_any = false;
-    let mut lap_steps = 0usize;
     let mut consecutive_entry_failures = 0usize;
 
     'rotation: loop {
@@ -16161,11 +16331,6 @@ async fn run_boss_farm_flow(
                         break 'rotation;
                     }
                 }
-                lap_steps += 1;
-                if lap_steps >= routes.len() {
-                    lap_steps = 0;
-                    lap_engaged_any = false;
-                }
                 route_idx = next_idx;
                 rotated_from_prev = true;
                 continue 'rotation;
@@ -16222,11 +16387,6 @@ async fn run_boss_farm_flow(
                     if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
                         break 'rotation;
                     }
-                }
-                lap_steps += 1;
-                if lap_steps >= routes.len() {
-                    lap_steps = 0;
-                    lap_engaged_any = false;
                 }
                 route_idx = next_idx;
                 rotated_from_prev = true;
@@ -16355,7 +16515,9 @@ async fn run_boss_farm_flow(
         }
 
         // STEP 4: Continuous Boss Scan, Attack (no movement if already in range!),
-        // hologram "Sẵn sàng" detection -> jump to spawn Boss, and multi-map auto-rotation after kill/cooldown
+        // hologram "Sẵn sàng" detection -> jump to spawn Boss.
+        // In multi-boss mode: if Boss isn't ready yet, ALWAYS wait until it spawns & is defeated;
+        // once defeated, wait at anchor until respawn countdown drops to <= 1 minute (<= 60s), then warp to next Boss!
         let arrived_at = Instant::now();
         let mut last_equip_check = Instant::now() - Duration::from_secs(10);
         let mut last_attack_at = Instant::now() - Duration::from_secs(10);
@@ -16364,11 +16526,11 @@ async fn run_boss_farm_flow(
         let mut last_summon_jump_at = Instant::now() - Duration::from_secs(10);
         let mut last_fallback_jump_at = Instant::now();
         let mut last_countdown_log_at = Instant::now() - Duration::from_secs(60);
+        let mut last_post_kill_log_at = Instant::now() - Duration::from_secs(60);
         let mut last_mob_seen_at = Instant::now();
-        let mut summon_attempted_at: Option<Instant> = None;
-        let mut summon_attempts: u8 = 0;
-        let mut countdown_seen_since: Option<Instant> = None;
         let mut countdown_after_engage_since: Option<Instant> = None;
+        let mut killed_boss_at: Option<Instant> = None;
+        let mut initial_unknown_probe_done = false;
         let mut chasing = false;
         let mut engaged_boss = false;
         let mut advance_to_next = false;
@@ -16469,6 +16631,170 @@ async fn run_boss_farm_flow(
                 }
             }
 
+            // Multi-boss Phase B: Boss on this map has ALREADY been defeated -> return to anchor and wait
+            // until the Boss respawn countdown reaches <= 1 minute (<= 60s), then warp to next Boss map!
+            if is_multi
+                && let Some(killed_at) = killed_boss_at
+            {
+                if chasing {
+                    stop_pathfinding_clean(&bot).await;
+                    chasing = false;
+                }
+                if route.underwater {
+                    bot.set_crouching(false);
+                    bot.walk(WalkDirection::None);
+                }
+
+                // Self-defend in-place if a stray mob walks into attack range while waiting
+                if !in_range.is_empty() {
+                    let min_interval =
+                        Duration::from_secs_f64(1.0 / farm.attacks_per_sec.clamp(0.5, 20.0));
+                    let cooldown_ok =
+                        !farm.use_attack_cooldown || bot.attack_cooldown_remaining_ticks() == 0;
+                    if last_attack_at.elapsed() >= min_interval && cooldown_ok {
+                        let count = farm.max_targets_per_tick.clamp(1, 20);
+                        for target in in_range.into_iter().take(count) {
+                            if farm.look_at_target {
+                                bot.look_at(Vec3::new(
+                                    target.pos.x,
+                                    target.pos.y + 0.9,
+                                    target.pos.z,
+                                ));
+                            }
+                            bot.attack(target.entity);
+                        }
+                        last_attack_at = Instant::now();
+                    }
+                } else if bot.position().distance_to(anchor_vec) > 2.2 {
+                    // Return to anchor so we stand right beside the Boss beacon hologram to read its countdown
+                    if route.underwater {
+                        let _ = navigate_to_water_target(
+                            &bot,
+                            &manager,
+                            &runner,
+                            session_id,
+                            route.boss_anchor,
+                            1.5,
+                            route.boss_map_label,
+                            true,
+                            true,
+                        )
+                        .await;
+                    } else {
+                        let _ = navigate_to_coord(
+                            &bot,
+                            &manager,
+                            &runner,
+                            session_id,
+                            route.boss_anchor,
+                            1.3,
+                            route.boss_map_label,
+                        )
+                        .await;
+                    }
+                }
+
+                match scan_boss_spawn_hologram(&bot, anchor_vec) {
+                    BossHologramStatus::Countdown(txt) => match parse_boss_countdown_secs(&txt) {
+                        Some(rem_secs) if rem_secs <= 60 => {
+                            if killed_at.elapsed() >= Duration::from_millis(2200) {
+                                manager.log_acc(
+                                    &acc_id,
+                                    &username,
+                                    "success",
+                                    format!(
+                                        "👹 {} hồi còn {txt} (≤ 1 phút) — tự động warp sang {}!",
+                                        route.boss_map_label, next_route.boss_map_label
+                                    ),
+                                );
+                                advance_to_next = true;
+                                break;
+                            }
+                            loop_delay = Duration::from_millis(220);
+                        }
+                        Some(_rem_secs) => {
+                            if last_post_kill_log_at.elapsed() >= Duration::from_secs(20) {
+                                last_post_kill_log_at = Instant::now();
+                                manager.log_acc(
+                                    &acc_id,
+                                    &username,
+                                    "system",
+                                    format!(
+                                        "⏳ Đã đánh xong {} (còn {txt}) — đợi thời gian còn ≤ 1 phút mới warp sang {}...",
+                                        route.boss_map_label, next_route.boss_map_label
+                                    ),
+                                );
+                            }
+                            apply_bot_power_profile(&bot, &runner, 10, 10, 4);
+                            loop_delay = Duration::from_millis(350);
+                        }
+                        None => {
+                            if killed_at.elapsed() >= Duration::from_secs(60) {
+                                manager.log_acc(
+                                    &acc_id,
+                                    &username,
+                                    "success",
+                                    format!(
+                                        "👹 Đã đợi đủ 1 phút sau khi hạ {} ({txt}) — tự động warp sang {}!",
+                                        route.boss_map_label, next_route.boss_map_label
+                                    ),
+                                );
+                                advance_to_next = true;
+                                break;
+                            }
+                            apply_bot_power_profile(&bot, &runner, 10, 10, 4);
+                            loop_delay = Duration::from_millis(350);
+                        }
+                    },
+                    BossHologramStatus::Ready(txt) => {
+                        if killed_at.elapsed() >= Duration::from_millis(2200) {
+                            manager.log_acc(
+                                &acc_id,
+                                &username,
+                                "success",
+                                format!(
+                                    "👹 {} đã hiện [{txt}] sau khi hạ Boss — tự động warp sang {}!",
+                                    route.boss_map_label, next_route.boss_map_label
+                                ),
+                            );
+                            advance_to_next = true;
+                            break;
+                        }
+                        loop_delay = Duration::from_millis(220);
+                    }
+                    BossHologramStatus::Unknown => {
+                        if killed_at.elapsed() >= Duration::from_secs(60) {
+                            manager.log_acc(
+                                &acc_id,
+                                &username,
+                                "success",
+                                format!(
+                                    "👹 Đã đợi 1 phút sau khi hạ {} — tự động warp sang {}!",
+                                    route.boss_map_label, next_route.boss_map_label
+                                ),
+                            );
+                            advance_to_next = true;
+                            break;
+                        }
+                        if last_post_kill_log_at.elapsed() >= Duration::from_secs(20) {
+                            last_post_kill_log_at = Instant::now();
+                            manager.log_acc(
+                                &acc_id,
+                                &username,
+                                "system",
+                                format!(
+                                    "⏳ Đã đánh xong {} — đang đọc đồng hồ hồi sinh (đợi còn ≤ 1 phút để sang {})...",
+                                    route.boss_map_label, next_route.boss_map_label
+                                ),
+                            );
+                        }
+                        apply_bot_power_profile(&bot, &runner, 10, 10, 4);
+                        loop_delay = Duration::from_millis(350);
+                    }
+                }
+                continue;
+            }
+
             if !in_range.is_empty() {
                 // TARGET ALREADY IN ATTACK RANGE -> DO NOT MOVE! Stop any active walk immediately and attack!
                 apply_bot_power_profile(&bot, &runner, 20, 20, 4);
@@ -16484,7 +16810,6 @@ async fn run_boss_farm_flow(
                 }
                 engaged_boss = true;
                 last_mob_seen_at = Instant::now();
-                countdown_seen_since = None;
                 countdown_after_engage_since = None;
 
                 in_range.sort_by(|a, b| {
@@ -16516,7 +16841,6 @@ async fn run_boss_farm_flow(
                 apply_bot_power_profile(&bot, &runner, 20, 20, 4);
                 engaged_boss = true;
                 last_mob_seen_at = Instant::now();
-                countdown_seen_since = None;
                 countdown_after_engage_since = None;
 
                 out_of_range.sort_by(|a, b| {
@@ -16586,44 +16910,47 @@ async fn run_boss_farm_flow(
                     bot.walk(WalkDirection::None);
                 }
 
-                // Multi-boss rotation: once we engaged & defeated the Boss, wait briefly for drops
-                // then immediately warp to the next selected Boss map!
+                // Multi-boss rotation: detect when Boss has been defeated -> enter Post-Kill Wait (<= 1 min)!
                 if is_multi && engaged_boss {
                     let holo_now = scan_boss_spawn_hologram(&bot, anchor_vec);
                     let holo_is_countdown = matches!(holo_now, BossHologramStatus::Countdown(_));
                     if holo_is_countdown {
                         let cd_since = *countdown_after_engage_since.get_or_insert_with(Instant::now);
                         if cd_since.elapsed() >= Duration::from_millis(1800) {
-                            lap_engaged_any = true;
+                            engaged_boss = false;
+                            killed_boss_at = Some(Instant::now());
+                            last_post_kill_log_at = Instant::now() - Duration::from_secs(60);
                             manager.log_acc(
                                 &acc_id,
                                 &username,
                                 "success",
                                 format!(
-                                    "👹 Đã đánh xong {} — tự động warp sang {}!",
+                                    "👹 Đã đánh xong {} — đợi thời gian hồi còn ≤ 1 phút rồi tự warp sang {}!",
                                     route.boss_map_label, next_route.boss_map_label
                                 ),
                             );
-                            advance_to_next = true;
-                            break;
+                            loop_delay = Duration::from_millis(200);
+                            continue;
                         }
                     } else {
                         countdown_after_engage_since = None;
                         if any_arena_mob_alive {
                             last_mob_seen_at = Instant::now();
                         } else if last_mob_seen_at.elapsed() >= Duration::from_millis(2500) {
-                            lap_engaged_any = true;
+                            engaged_boss = false;
+                            killed_boss_at = Some(Instant::now());
+                            last_post_kill_log_at = Instant::now() - Duration::from_secs(60);
                             manager.log_acc(
                                 &acc_id,
                                 &username,
                                 "success",
                                 format!(
-                                    "👹 Đã đánh xong {} — tự động warp sang {}!",
+                                    "👹 Đã đánh xong {} — quay về điểm mốc và đợi thời gian còn ≤ 1 phút rồi sang {}!",
                                     route.boss_map_label, next_route.boss_map_label
                                 ),
                             );
-                            advance_to_next = true;
-                            break;
+                            loop_delay = Duration::from_millis(200);
+                            continue;
                         }
                     }
                     loop_delay = Duration::from_millis(220);
@@ -16677,36 +17004,14 @@ async fn run_boss_farm_flow(
                     }
                     loop_delay = Duration::from_millis(200);
                 } else {
-                    // Standing at boss anchor waiting for spawn -> watch floating hologram ("1m 12s" -> "Sẵn sàng")!
+                    // Standing at boss anchor waiting for Boss to be ready -> NEVER skip before killing the Boss!
                     match scan_boss_spawn_hologram(&bot, anchor_vec) {
                         BossHologramStatus::Ready(txt) => {
-                            countdown_seen_since = None;
-                            if is_multi
-                                && summon_attempts >= 4
-                                && summon_attempted_at
-                                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(12))
-                            {
-                                manager.log_acc(
-                                    &acc_id,
-                                    &username,
-                                    "warn",
-                                    format!(
-                                        "⚠️ Đã nhảy gọi Boss tại {} nhưng chưa thấy Boss xuất hiện — tự động chuyển sang {}!",
-                                        route.boss_map_label, next_route.boss_map_label
-                                    ),
-                                );
-                                advance_to_next = true;
-                                break;
-                            }
                             if last_summon_jump_at.elapsed() >= Duration::from_secs(3) {
                                 apply_bot_power_profile(&bot, &runner, 20, 20, 4);
                                 bot.jump();
                                 last_summon_jump_at = Instant::now();
                                 last_fallback_jump_at = Instant::now();
-                                summon_attempts = summon_attempts.saturating_add(1);
-                                if summon_attempted_at.is_none() {
-                                    summon_attempted_at = Some(Instant::now());
-                                }
                                 manager.log_acc(
                                     &acc_id,
                                     &username,
@@ -16722,27 +17027,19 @@ async fn run_boss_farm_flow(
                         }
                         BossHologramStatus::Countdown(txt) => {
                             last_fallback_jump_at = Instant::now();
-                            if is_multi {
-                                let cd_since = *countdown_seen_since.get_or_insert_with(Instant::now);
-                                if !any_arena_mob_alive
-                                    && cd_since.elapsed() >= Duration::from_millis(2200)
-                                {
+                            if last_countdown_log_at.elapsed() >= Duration::from_secs(30) {
+                                last_countdown_log_at = Instant::now();
+                                if is_multi {
                                     manager.log_acc(
                                         &acc_id,
                                         &username,
                                         "system",
                                         format!(
-                                            "⏳ {} đang hồi sinh ({txt}) — tự động chuyển sang {}!",
+                                            "⏳ {} chưa sẵn sàng ({txt}) — đứng đợi đánh xong Boss rồi mới đổi sang {}...",
                                             route.boss_map_label, next_route.boss_map_label
                                         ),
                                     );
-                                    advance_to_next = true;
-                                    break;
-                                }
-                                loop_delay = Duration::from_millis(250);
-                            } else {
-                                if last_countdown_log_at.elapsed() >= Duration::from_secs(30) {
-                                    last_countdown_log_at = Instant::now();
+                                } else {
                                     manager.log_acc(
                                         &acc_id,
                                         &username,
@@ -16753,60 +17050,36 @@ async fn run_boss_farm_flow(
                                         ),
                                     );
                                 }
-                                apply_bot_power_profile(&bot, &runner, 10, 10, 4);
-                                loop_delay = Duration::from_millis(350);
                             }
+                            apply_bot_power_profile(&bot, &runner, 10, 10, 4);
+                            loop_delay = Duration::from_millis(350);
                         }
                         BossHologramStatus::Unknown => {
-                            if is_multi {
-                                if arrived_at.elapsed() >= Duration::from_secs(2)
-                                    && summon_attempts < 2
-                                    && last_summon_jump_at.elapsed() >= Duration::from_secs(3)
-                                {
-                                    apply_bot_power_profile(&bot, &runner, 20, 20, 4);
-                                    bot.jump();
-                                    last_summon_jump_at = Instant::now();
-                                    summon_attempts = summon_attempts.saturating_add(1);
-                                    if summon_attempted_at.is_none() {
-                                        summon_attempted_at = Some(Instant::now());
-                                    }
-                                    sleep(Duration::from_millis(280)).await;
-                                } else if !any_arena_mob_alive
-                                    && arrived_at.elapsed() >= Duration::from_secs(10)
-                                {
-                                    manager.log_acc(
-                                        &acc_id,
-                                        &username,
-                                        "system",
-                                        format!(
-                                            "👹 Chưa thấy Boss tại {} — tự động chuyển sang {}!",
-                                            route.boss_map_label, next_route.boss_map_label
-                                        ),
-                                    );
-                                    advance_to_next = true;
-                                    break;
-                                }
-                                loop_delay = Duration::from_millis(250);
-                            } else {
-                                if last_fallback_jump_at.elapsed() >= Duration::from_secs(120) {
-                                    apply_bot_power_profile(&bot, &runner, 20, 20, 4);
-                                    bot.jump();
-                                    last_summon_jump_at = Instant::now();
-                                    last_fallback_jump_at = Instant::now();
-                                    manager.log_acc(
-                                        &acc_id,
-                                        &username,
-                                        "system",
-                                        format!(
-                                            "👹 Chưa thấy chữ đếm ngược sau 2 phút — tự động nhảy lên kiểm tra spawn {}!",
-                                            route.boss_map_label
-                                        ),
-                                    );
-                                    sleep(Duration::from_millis(280)).await;
-                                }
-                                apply_bot_power_profile(&bot, &runner, 10, 10, 4);
-                                loop_delay = Duration::from_millis(350);
+                            if !initial_unknown_probe_done && arrived_at.elapsed() >= Duration::from_secs(4) {
+                                initial_unknown_probe_done = true;
+                                apply_bot_power_profile(&bot, &runner, 20, 20, 4);
+                                bot.jump();
+                                last_summon_jump_at = Instant::now();
+                                last_fallback_jump_at = Instant::now();
+                                sleep(Duration::from_millis(280)).await;
+                            } else if last_fallback_jump_at.elapsed() >= Duration::from_secs(120) {
+                                apply_bot_power_profile(&bot, &runner, 20, 20, 4);
+                                bot.jump();
+                                last_summon_jump_at = Instant::now();
+                                last_fallback_jump_at = Instant::now();
+                                manager.log_acc(
+                                    &acc_id,
+                                    &username,
+                                    "system",
+                                    format!(
+                                        "👹 Chưa thấy chữ đếm ngược sau 2 phút — tự động nhảy lên kiểm tra spawn {}!",
+                                        route.boss_map_label
+                                    ),
+                                );
+                                sleep(Duration::from_millis(280)).await;
                             }
+                            apply_bot_power_profile(&bot, &runner, 10, 10, 4);
+                            loop_delay = Duration::from_millis(350);
                         }
                     }
                 }
@@ -16828,33 +17101,9 @@ async fn run_boss_farm_flow(
             break 'rotation;
         }
 
-        lap_steps += 1;
         route_idx = next_idx;
         rotated_from_prev = true;
-
-        if lap_steps >= routes.len() {
-            if !lap_engaged_any {
-                manager.log_acc(
-                    &acc_id,
-                    &username,
-                    "system",
-                    format!(
-                        "⏳ Tất cả {} bản đồ Boss đã chọn đều đang hồi — nghỉ 12 giây rồi xoay vòng lại...",
-                        routes.len()
-                    ),
-                );
-                for _ in 0..48 {
-                    sleep(Duration::from_millis(250)).await;
-                    if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
-                        break 'rotation;
-                    }
-                }
-            }
-            lap_steps = 0;
-            lap_engaged_any = false;
-        } else {
-            sleep(Duration::from_millis(450)).await;
-        }
+        sleep(Duration::from_millis(450)).await;
     }
 
     if runner.is_session_valid(&bot, session_id) {
@@ -17909,38 +18158,48 @@ async fn navigate_dungeon_stage(
                 bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(3, 12));
             }
             1 => {
-                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(4, 16));
+                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(5, 18));
             }
             2 => {
                 bot.start_goto_with_opts(
                     RadiusGoal::new(target_vec, arrival_radius.max(1.8) as f32),
-                    make_opts(3, 14),
+                    make_opts(4, 15),
+                );
+            }
+            3 => {
+                bot.start_goto_with_opts(
+                    RadiusGoal::new(target_vec, arrival_radius.max(2.8) as f32),
+                    make_opts(4, 15),
                 );
             }
             _ => {
-                // Gentle short forward nudge along the exact bearing toward `dest` (0°, ±22°, ±40°; 7-10m)
-                const FORWARD_NUDGES: [f64; 5] = [0.0, 22.0, -22.0, 40.0, -40.0];
-                let ang = FORWARD_NUDGES[((recovery_mode - 3) as usize) % FORWARD_NUDGES.len()];
+                // Step slightly sideways/upward out of recessed overhangs before retrying full bridge path
+                const ESCAPE_ANGLES: [f64; 3] = [35.0, -35.0, 145.0];
+                let ang = ESCAPE_ANGLES[((recovery_mode - 4) as usize) % ESCAPE_ANGLES.len()];
                 let dx = target_vec.x - pos.x;
                 let dz = target_vec.z - pos.z;
                 let len = horiz.max(0.1);
-                let step = horiz.min(9.0).max(4.5);
+                let step = horiz.min(6.5).max(3.5);
                 let (sin_a, cos_a) = ang.to_radians().sin_cos();
                 let ux = (dx / len) * cos_a - (dz / len) * sin_a;
                 let uz = (dx / len) * sin_a + (dz / len) * cos_a;
-                let mid_y = pos.y + (target_vec.y - pos.y).clamp(-3.0, 3.0);
+                let mid_y = if pos.y + 0.8 < target_vec.y {
+                    (pos.y + 1.5).min(target_vec.y)
+                } else {
+                    pos.y + (target_vec.y - pos.y).clamp(-2.5, 2.5)
+                };
                 let mid_vec = Vec3::new(pos.x + ux * step, mid_y, pos.z + uz * step);
-                bot.start_goto_with_opts(RadiusGoal::new(mid_vec, 2.0), make_opts(1, 5));
+                bot.start_goto_with_opts(RadiusGoal::new(mid_vec, 1.8), make_opts(2, 6));
             }
         }
 
         let mut progress_anchor = pos;
         let mut last_progress_at = Instant::now();
         let leg_start = Instant::now();
-        let max_leg_dur = if recovery_mode >= 3 {
-            Duration::from_secs(6)
+        let max_leg_dur = if recovery_mode >= 4 {
+            Duration::from_secs(7)
         } else {
-            Duration::from_secs(24)
+            Duration::from_secs(26)
         };
         let mut best_leg_dist = pos.distance_to(target_vec);
 
@@ -17994,7 +18253,7 @@ async fn navigate_dungeon_stage(
             if bot.is_goto_target_reached() && leg_start.elapsed() >= Duration::from_millis(450) {
                 break;
             }
-            let stall_limit = if recovery_mode <= 2 {
+            let stall_limit = if recovery_mode <= 3 {
                 Duration::from_secs(12)
             } else {
                 Duration::from_secs(6)
@@ -18010,7 +18269,7 @@ async fn navigate_dungeon_stage(
         if after_d + 1.5 < pos.distance_to(target_vec) {
             recovery_mode = 0;
         } else {
-            recovery_mode = (recovery_mode + 1) % 8;
+            recovery_mode = (recovery_mode + 1) % 7;
             if last_repath_log.elapsed() >= Duration::from_secs(12)
                 && let Some(ref acc) = acc_meta
             {
