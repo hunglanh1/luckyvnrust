@@ -191,6 +191,8 @@ pub struct FarmSettings {
     pub target_filter: String,
     #[serde(default)]
     pub attack_players: bool,
+    #[serde(default)]
+    pub move_while_attacking_players: bool,
     #[serde(default = "default_true")]
     pub ignore_own_accounts: bool,
     #[serde(default = "default_farm_max_targets")]
@@ -259,6 +261,7 @@ impl Default for FarmSettings {
             target_mode: default_farm_target_mode(),
             target_filter: String::new(),
             attack_players: false,
+            move_while_attacking_players: false,
             ignore_own_accounts: true,
             max_targets_per_tick: default_farm_max_targets(),
             priority: default_farm_priority(),
@@ -3337,7 +3340,7 @@ impl BotManager {
         ) {
             farm.target_mode = "all_mobs".to_string();
         }
-        if farm.target_mode == "players_only" {
+        if farm.target_mode == "players_only" || farm.move_while_attacking_players {
             farm.attack_players = true;
         }
         if !matches!(farm.priority.as_str(), "nearest" | "lowest_hp") {
@@ -3351,11 +3354,12 @@ impl BotManager {
         self.log_global(
             "success",
             format!(
-                "Đã lưu cài đặt Farm Mob (Tầm: {:.1}m, Tốc độ: {:.1}/s, Mục tiêu: {}, Đánh người chơi: {}).",
+                "Đã lưu cài đặt Farm Mob (Tầm: {:.1}m, Tốc độ: {:.1}/s, Mục tiêu: {}, Đánh người chơi: {}, Vừa đi vừa PvP: {}).",
                 farm.attack_range,
                 farm.attacks_per_sec,
                 farm.target_mode,
-                if farm.attack_players { "BẬT" } else { "TẮT" }
+                if farm.attack_players { "BẬT" } else { "TẮT" },
+                if farm.move_while_attacking_players { "BẬT" } else { "TẮT" }
             ),
         );
         self.emit_state();
@@ -6285,7 +6289,10 @@ async fn goto_leg_with_progress<G: azalea::pathfinder::goals::Goal + 'static>(
 
     let mut last_progress_pos = bot.position();
     let mut last_progress_at = Instant::now();
+    let mut last_sample_at = Instant::now();
     let mut last_log_at = Instant::now();
+    let mut last_pvp_skill_at = Instant::now() - Duration::from_secs(120);
+    let mut last_pvp_attack_at = Instant::now() - Duration::from_secs(10);
     let mut last_cell = (
         (last_progress_pos.x.floor() as i32).div_euclid(8),
         (last_progress_pos.z.floor() as i32).div_euclid(8),
@@ -6313,6 +6320,8 @@ async fn goto_leg_with_progress<G: azalea::pathfinder::goals::Goal + 'static>(
     };
 
     loop {
+        let move_pvp_on = manager.get_settings().farm.move_while_attacking_players;
+        let poll_ms = if move_pvp_on { 110 } else { 750 };
         tokio::select! {
             _ = runner.nav_cancel_notify.notified() => {
                 if !runner.is_nav_valid(bot, session_id, nav_gen) {
@@ -6328,13 +6337,25 @@ async fn goto_leg_with_progress<G: azalea::pathfinder::goals::Goal + 'static>(
                 }
                 return GotoLegOutcome::Finished;
             }
-            _ = sleep(Duration::from_millis(750)) => {
+            _ = sleep(Duration::from_millis(poll_ms)) => {
                 if !runner.is_nav_valid(bot, session_id, nav_gen) {
                     if !runner.is_shutting_down() {
                         stop_pathfinding_clean(bot).await;
                     }
                     return GotoLegOutcome::Cancelled;
                 }
+                if move_pvp_on {
+                    pvp_travel_combat_pulse(
+                        bot,
+                        manager,
+                        &mut last_pvp_skill_at,
+                        &mut last_pvp_attack_at,
+                    );
+                }
+                if last_sample_at.elapsed() < Duration::from_millis(750) {
+                    continue;
+                }
+                last_sample_at = Instant::now();
                 let cur = bot.position();
                 record_sample(cur, trail, visited_cells, &mut last_cell);
                 if cur.distance_to(last_progress_pos) >= 0.75 {
@@ -14182,7 +14203,8 @@ fn is_valid_farm_target(
     }
 
     let kind_name = ent.kind.as_str();
-    let allow_players = farm.attack_players || farm.target_mode == "players_only";
+    let allow_players =
+        farm.attack_players || farm.move_while_attacking_players || farm.target_mode == "players_only";
 
     if ent.is_player || kind_name == "player" {
         if !allow_players {
@@ -14399,6 +14421,127 @@ fn right_click_held_item(bot: &Client) {
     right_click_held_item_at(bot, None);
 }
 
+/// Simultaneous move-while-fighting pulse against live players during navigation:
+/// Attacks nearby players and casts sword skill aimed at their torso while immediately restoring
+/// travel `LookDirection` so walking/sprinting never stalls or veers off course.
+fn pvp_travel_combat_pulse(
+    bot: &Client,
+    manager: &Arc<BotManager>,
+    last_skill_at: &mut Instant,
+    last_attack_at: &mut Instant,
+) {
+    let farm = manager.get_settings().farm;
+    if !farm.move_while_attacking_players {
+        return;
+    }
+    if is_at_hub(bot.position()) {
+        return;
+    }
+    let has_open_gui = bot
+        .get_component::<Inventory>()
+        .is_some_and(|inv| inv.id != 0);
+    if has_open_gui {
+        return;
+    }
+
+    let custom_keywords: Vec<String> = if farm.target_mode == "custom" {
+        farm.target_filter
+            .split([',', ';', '\n'])
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let own_usernames: HashSet<String> = if farm.ignore_own_accounts {
+        manager
+            .store
+            .lock()
+            .accounts
+            .iter()
+            .map(|a| a.username.trim().to_lowercase())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let players = safe_nearest_entities::<(
+        With<AbstractLiving>,
+        With<EntityPlayer>,
+        Without<Dead>,
+    )>(bot);
+
+    let skill_scan_range = farm.skill_range.clamp(2.0, 32.0).max(farm.attack_range);
+    let mut in_range: Vec<(NearbyEntity, f64, f32)> = Vec::new();
+    let mut nearest_skill: Option<(NearbyEntity, f64)> = None;
+
+    for ent in players {
+        let Some((dist, hp)) = is_valid_farm_target(
+            &ent,
+            bot.entity,
+            &farm,
+            &custom_keywords,
+            &own_usernames,
+        ) else {
+            continue;
+        };
+        if farm.auto_skill
+            && dist <= skill_scan_range
+            && nearest_skill.as_ref().is_none_or(|(_, d)| dist < *d)
+        {
+            nearest_skill = Some((ent.clone(), dist));
+        }
+        if dist <= farm.attack_range {
+            in_range.push((ent, dist, hp));
+        }
+    }
+
+    if farm.auto_skill
+        && let Some((skill_target, _)) = nearest_skill
+    {
+        let cd = Duration::from_secs_f64(farm.skill_cooldown_secs.clamp(0.25, 120.0));
+        if last_skill_at.elapsed() >= cd && is_holding_sword(bot) {
+            let torso = Vec3::new(
+                skill_target.pos.x,
+                skill_target.pos.y + 0.95,
+                skill_target.pos.z,
+            );
+            let prev_look = {
+                let ecs = bot.ecs.lock();
+                ecs.get::<LookDirection>(bot.entity)
+                    .map(|d| (d.y_rot(), d.x_rot()))
+            };
+            right_click_held_item_at(bot, Some(torso));
+            if let Some((yaw, pitch)) = prev_look {
+                let _ = bot.set_direction(yaw, pitch);
+            }
+            *last_skill_at = Instant::now();
+        }
+    }
+
+    if !in_range.is_empty() {
+        if farm.priority == "lowest_hp" {
+            in_range.sort_by(|a, b| {
+                a.2.partial_cmp(&b.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+        } else {
+            in_range.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        }
+        let min_interval = Duration::from_secs_f64(1.0 / farm.attacks_per_sec.clamp(0.5, 20.0));
+        let cooldown_ok = !farm.use_attack_cooldown || bot.attack_cooldown_remaining_ticks() == 0;
+        if last_attack_at.elapsed() >= min_interval && cooldown_ok {
+            let count = farm.max_targets_per_tick.clamp(1, 20);
+            for (target, _, _) in in_range.into_iter().take(count) {
+                bot.attack(target.entity);
+            }
+            *last_attack_at = Instant::now();
+        }
+    }
+}
+
 fn start_farm_killaura(
     bot: Client,
     manager: Arc<BotManager>,
@@ -14487,6 +14630,10 @@ fn start_farm_killaura(
         let mut last_attack_at = Instant::now() - Duration::from_secs(10);
         let mut last_chase_at = Instant::now() - Duration::from_secs(10);
         let mut last_skill_at = Instant::now() - Duration::from_secs(120);
+        let mut strafe_sign: f64 = 1.0;
+        let mut last_strafe_flip = Instant::now();
+        let mut pvp_direct_moving = false;
+        let mut pvp_pathing_active = false;
         let mut loop_delay = Duration::from_millis(120);
 
         loop {
@@ -14506,6 +14653,12 @@ fn start_farm_killaura(
                 .get_component::<Inventory>()
                 .is_some_and(|inv| inv.id != 0);
             if rnr.inner.lock().dang_thuc_thi_vao_dao || has_open_gui {
+                if pvp_direct_moving {
+                    bot.walk(WalkDirection::None);
+                    disable_sprint(&bot);
+                    pvp_direct_moving = false;
+                }
+                pvp_pathing_active = false;
                 loop_delay = Duration::from_millis(400);
                 continue;
             }
@@ -14547,7 +14700,9 @@ fn start_farm_killaura(
                 Vec::new()
             };
 
-            let allow_players = farm.attack_players || farm.target_mode == "players_only";
+            let allow_players = farm.attack_players
+                || farm.move_while_attacking_players
+                || farm.target_mode == "players_only";
             let own_usernames: HashSet<String> = if allow_players && farm.ignore_own_accounts {
                 mgr.store
                     .lock()
@@ -14577,7 +14732,10 @@ fn start_farm_killaura(
             let mut in_range: Vec<(NearbyEntity, f64, f32)> = Vec::new();
             let mut nearest_chase: Option<(NearbyEntity, f64)> = None;
             let mut nearest_skill: Option<(NearbyEntity, f64)> = None;
+            let mut nearest_player_skill: Option<(NearbyEntity, f64)> = None;
+            let mut best_pvp_player: Option<(NearbyEntity, f64, f32)> = None;
             let skill_scan_range = farm.skill_range.clamp(2.0, 32.0).max(farm.attack_range);
+            let pvp_chase_range = farm.chase_range.max(18.0);
 
             for ent in living_entities {
                 let Some((dist, hp)) = is_valid_farm_target(
@@ -14589,11 +14747,30 @@ fn start_farm_killaura(
                 ) else {
                     continue;
                 };
-                if farm.auto_skill
-                    && dist <= skill_scan_range
-                    && nearest_skill.as_ref().is_none_or(|(_, d)| dist < *d)
-                {
-                    nearest_skill = Some((ent.clone(), dist));
+                if farm.auto_skill && dist <= skill_scan_range {
+                    if ent.is_player
+                        && nearest_player_skill.as_ref().is_none_or(|(_, d)| dist < *d)
+                    {
+                        nearest_player_skill = Some((ent.clone(), dist));
+                    }
+                    if nearest_skill.as_ref().is_none_or(|(_, d)| dist < *d) {
+                        nearest_skill = Some((ent.clone(), dist));
+                    }
+                }
+                if farm.move_while_attacking_players && ent.is_player && dist <= pvp_chase_range {
+                    let is_better = match &best_pvp_player {
+                        None => true,
+                        Some((_, bd, bhp)) => {
+                            if farm.priority == "lowest_hp" {
+                                hp < *bhp || ((hp - *bhp).abs() < 1e-3 && dist < *bd)
+                            } else {
+                                dist < *bd
+                            }
+                        }
+                    };
+                    if is_better {
+                        best_pvp_player = Some((ent.clone(), dist, hp));
+                    }
                 }
                 if dist <= farm.attack_range {
                     in_range.push((ent, dist, hp));
@@ -14604,13 +14781,20 @@ fn start_farm_killaura(
                 }
             }
 
-            // Auto Skill (Lava): instant zero-lag aimed right-click while holding a sword whenever a nearby mob spawns
+            // Auto Skill (Lava): instant zero-lag aimed right-click while holding a sword
+            // Prefer aiming at players when `move_while_attacking_players` is active, and restore
+            // travel LookDirection afterward so firing skills mid-run never breaks movement heading.
+            let chosen_skill = if farm.move_while_attacking_players {
+                nearest_player_skill.or(nearest_skill)
+            } else {
+                nearest_skill
+            };
             if farm.auto_skill
-                && let Some((skill_target, skill_dist)) = nearest_skill
+                && let Some((skill_target, skill_dist)) = chosen_skill
             {
                 let cd = Duration::from_secs_f64(farm.skill_cooldown_secs.clamp(0.25, 120.0));
                 if last_skill_at.elapsed() >= cd && is_holding_sword(&bot) {
-                    let aim = if farm.look_at_target {
+                    let aim = if farm.look_at_target || farm.move_while_attacking_players {
                         Some(Vec3::new(
                             skill_target.pos.x,
                             skill_target.pos.y + 0.95,
@@ -14619,20 +14803,197 @@ fn start_farm_killaura(
                     } else {
                         None
                     };
+                    let restore_heading = farm.move_while_attacking_players
+                        || pvp_direct_moving
+                        || pvp_pathing_active;
+                    let prev_look = if restore_heading {
+                        let ecs = bot.ecs.lock();
+                        ecs.get::<LookDirection>(bot.entity)
+                            .map(|d| (d.y_rot(), d.x_rot()))
+                    } else {
+                        None
+                    };
                     right_click_held_item_at(&bot, aim);
+                    if let Some((yaw, pitch)) = prev_look {
+                        let _ = bot.set_direction(yaw, pitch);
+                    }
                     last_skill_at = Instant::now();
+                    let target_lbl = if skill_target.is_player && !skill_target.player_name.is_empty() {
+                        format!("người chơi {}", skill_target.player_name)
+                    } else {
+                        "mục tiêu".to_string()
+                    };
                     mgr.log_acc(
                         &acc.id,
                         &acc.username,
                         "system",
                         format!(
-                            "🔥 Auto Skill: chuột phải kiếm vào quái (cách {:.1}m • hồi chiêu {:.1}s).",
+                            "🔥 Auto Skill: chuột phải kiếm vào {} (cách {:.1}m • hồi chiêu {:.1}s).",
+                            target_lbl,
                             skill_dist,
                             farm.skill_cooldown_secs.clamp(0.25, 120.0)
                         ),
                     );
                 }
             }
+
+            // Active PvP Move-While-Attacking mode: continuously sprint-chase / circle-strafe around
+            // enemy players while simultaneously slashing & casting skills without ever freezing!
+            if farm.move_while_attacking_players
+                && let Some((pvp_target, pvp_dist, _)) = best_pvp_player
+            {
+                apply_bot_power_profile(&bot, &rnr, 30, 20, 4);
+
+                // 1. Simultaneous Melee Attack (does NOT disable sprint or stop strafing!)
+                if !in_range.is_empty() {
+                    in_range.sort_by(|a, b| {
+                        b.0.is_player
+                            .cmp(&a.0.is_player)
+                            .then_with(|| {
+                                if farm.priority == "lowest_hp" {
+                                    a.2.partial_cmp(&b.2)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                        .then_with(|| {
+                                            a.1.partial_cmp(&b.1)
+                                                .unwrap_or(std::cmp::Ordering::Equal)
+                                        })
+                                } else {
+                                    a.1.partial_cmp(&b.1)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                }
+                            })
+                    });
+                    let min_interval =
+                        Duration::from_secs_f64(1.0 / farm.attacks_per_sec.clamp(0.5, 20.0));
+                    let cooldown_ok = !farm.use_attack_cooldown
+                        || bot.attack_cooldown_remaining_ticks() == 0;
+                    if last_attack_at.elapsed() >= min_interval && cooldown_ok {
+                        let count = farm.max_targets_per_tick.clamp(1, 20);
+                        let prev_look = if farm.look_at_target {
+                            let ecs = bot.ecs.lock();
+                            ecs.get::<LookDirection>(bot.entity)
+                                .map(|d| (d.y_rot(), d.x_rot()))
+                        } else {
+                            None
+                        };
+                        for (target, _, _) in in_range.into_iter().take(count) {
+                            if farm.look_at_target {
+                                bot.look_at(Vec3::new(
+                                    target.pos.x,
+                                    target.pos.y + 0.9,
+                                    target.pos.z,
+                                ));
+                            }
+                            bot.attack(target.entity);
+                        }
+                        if let Some((yaw, pitch)) = prev_look {
+                            let _ = bot.set_direction(yaw, pitch);
+                        }
+                        last_attack_at = Instant::now();
+                    }
+                }
+
+                // 2. Continuous Movement (fast Baritone chase at long range, real-time circle-strafe up close)
+                let bot_pos = bot.position();
+                let dy = (pvp_target.pos.y - bot_pos.y).abs();
+                if pvp_dist > 7.5 || dy > 1.8 {
+                    if pvp_direct_moving {
+                        bot.walk(WalkDirection::None);
+                        pvp_direct_moving = false;
+                    }
+                    if !pvp_pathing_active || last_chase_at.elapsed() >= Duration::from_millis(380) {
+                        last_chase_at = Instant::now();
+                        pvp_pathing_active = true;
+                        let radius = (farm.attack_range - 1.0).clamp(1.4, 2.4) as f32;
+                        enable_sprint(&bot);
+                        bot.start_goto_with_opts(
+                            RadiusGoal::new(pvp_target.pos, radius),
+                            PathfinderOpts::new().allow_mining(false),
+                        );
+                    }
+                } else {
+                    if pvp_pathing_active {
+                        stop_pathfinding_clean(&bot).await;
+                        pvp_pathing_active = false;
+                    }
+                    if last_strafe_flip.elapsed() >= Duration::from_millis(1150) {
+                        strafe_sign = -strafe_sign;
+                        last_strafe_flip = Instant::now();
+                    }
+                    let dx = pvp_target.pos.x - bot_pos.x;
+                    let dz = pvp_target.pos.z - bot_pos.z;
+                    let hlen = (dx * dx + dz * dz).sqrt().max(0.05);
+                    let bx = dx / hlen;
+                    let bz = dz / hlen;
+
+                    let desired_deg = if pvp_dist > 2.8 {
+                        22.0 * strafe_sign
+                    } else if pvp_dist >= 1.35 {
+                        58.0 * strafe_sign
+                    } else {
+                        105.0 * strafe_sign
+                    };
+                    let candidates = [
+                        desired_deg,
+                        -desired_deg,
+                        0.0,
+                        40.0 * strafe_sign,
+                        -40.0 * strafe_sign,
+                    ];
+
+                    let mut chosen_steer: Option<(f64, f64, bool, f64)> = None;
+                    for ang in candidates {
+                        let (sin_a, cos_a) = ang.to_radians().sin_cos();
+                        let ux = bx * cos_a - bz * sin_a;
+                        let uz = bx * sin_a + bz * cos_a;
+                        if let Some(need_jump) =
+                            dungeon_probe_safe_step(&bot, bot_pos, ux, uz, false)
+                        {
+                            chosen_steer = Some((ux, uz, need_jump, ang));
+                            break;
+                        }
+                    }
+
+                    if let Some((ux, uz, need_jump, ang)) = chosen_steer {
+                        if (ang + desired_deg).abs() < 0.5 && desired_deg.abs() > 1.0 {
+                            strafe_sign = -strafe_sign;
+                            last_strafe_flip = Instant::now();
+                        }
+                        bot.look_at(Vec3::new(
+                            bot_pos.x + ux * 3.0,
+                            bot_pos.y + 1.5,
+                            bot_pos.z + uz * 3.0,
+                        ));
+                        if pvp_dist > 2.2 && !need_jump {
+                            bot.sprint(SprintDirection::Forward);
+                        } else {
+                            bot.walk(WalkDirection::Forward);
+                        }
+                        pvp_direct_moving = true;
+                        let (on_ground, h_col) = bot
+                            .get_component::<azalea::entity::Physics>()
+                            .map(|p| (p.on_ground(), p.horizontal_collision))
+                            .unwrap_or((false, false));
+                        if on_ground && (need_jump || h_col) {
+                            bot.jump();
+                        }
+                    } else if pvp_direct_moving {
+                        bot.walk(WalkDirection::None);
+                        disable_sprint(&bot);
+                        pvp_direct_moving = false;
+                    }
+                }
+
+                loop_delay = Duration::from_millis(55);
+                continue;
+            }
+
+            if pvp_direct_moving {
+                bot.walk(WalkDirection::None);
+                disable_sprint(&bot);
+                pvp_direct_moving = false;
+            }
+            pvp_pathing_active = false;
 
             if !in_range.is_empty() {
                 apply_bot_power_profile(&bot, &rnr, 20, 20, 3);
@@ -14682,6 +15043,11 @@ fn start_farm_killaura(
                 }
                 loop_delay = Duration::from_millis(400);
             }
+        }
+
+        if pvp_direct_moving {
+            bot.walk(WalkDirection::None);
+            disable_sprint(&bot);
         }
 
         let mut rt = rnr.inner.lock();
