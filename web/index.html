@@ -5116,7 +5116,7 @@
             <button type="button" class="btn btn-gold btn-xs" id="btn-dungeon-scan">🔍 Warp Map 1 &amp; Quét /dungeon</button>
           </div>
           <div id="dungeon-scan-status" style="font-size:12px; color:var(--cream-muted);">
-            Bấm nút quét để bot tự warp về Map 1, mở /dungeon và hiển thị bảng 9×4 chọn độ khó.
+            Bấm thẳng Bắt đầu để tự vào Dungeon, hoặc bấm Quét để mở /dungeon và chọn độ khó trực tiếp trong game.
           </div>
           <div class="dungeon-gui-grid" id="dungeon-gui-grid" style="display:none;"></div>
           <div class="toggle-box" id="dungeon-picked-info" style="display:none; font-size:12px; color:#bae6fd; border-color:rgba(56,189,248,0.45);"></div>
@@ -6699,6 +6699,15 @@
           if (st && st.connected) {
             apiPost("/api/accounts/mastery/close", { id: activeMasteryAccId }).catch(() => {});
           }
+        }
+      }
+      if (id === "modal-dungeon") {
+        if (dungeonLiveAccountId) {
+          const st = getAccStatus(dungeonLiveAccountId);
+          if (st && st.connected && st.phase !== "dungeon") {
+            apiPost("/api/dungeon/close", { account_id: dungeonLiveAccountId }).catch(() => {});
+          }
+          dungeonLiveAccountId = null;
         }
       }
     }
@@ -9530,9 +9539,22 @@
     let dungeonSelectedMap = null;
     let dungeonSelectedAccIds = new Set();
     let dungeonGuiData = null;
+    let dungeonLiveAccountId = null;
+    let dungeonLiveScreenIdx = 0;
+    let dungeonLiveClicks = [];
     let dungeonDifficultySlot = null;
     let dungeonDifficultyName = "";
     let dungeonScanning = false;
+    let dungeonClicking = false;
+
+    function isDungeonDecorativePane(item) {
+      if (!item || !item.item_id) return true;
+      const id = String(item.item_id).toLowerCase();
+      if (!id.includes("glass_pane")) return false;
+      if (item.lore && item.lore.some((ln) => stripMcColors(ln).trim().length > 0)) return false;
+      const nm = stripMcColors(item.custom_name || "").trim();
+      return !nm || /^[\s\-_=.•▪▬]+$/.test(nm);
+    }
 
     function syncDungeonModalFields() {
       const chaseChk = $("dungeon-chase");
@@ -9623,9 +9645,22 @@
         if (pickedEl) pickedEl.style.display = "none";
         return;
       }
+      if (dungeonGuiData.teleported) {
+        if (statusEl) {
+          statusEl.innerHTML = `❄ <strong>${esc(dungeonGuiData.username)}</strong> đã ở trong Dungeon Map Noel — bấm <strong>❄ Bắt đầu Dungeon Noel</strong> để bot tự vượt 10 ải ngay!`;
+        }
+        grid.style.display = "none";
+        grid.innerHTML = "";
+        if (pickedEl) pickedEl.style.display = "none";
+        return;
+      }
       const slots = dungeonGuiData.slots;
       if (statusEl) {
-        statusEl.innerHTML = `Đã quét bảng <strong style="color:var(--gold-light);">${renderMcFormattedText(dungeonGuiData.title || "Dungeon")}</strong> từ <strong>${esc(dungeonGuiData.username)}</strong> — bấm chọn ô độ khó bên dưới:`;
+        if (dungeonGuiData.menu_closed) {
+          statusEl.innerHTML = `Bảng /dungeon của <strong>${esc(dungeonGuiData.username)}</strong> đã đóng — bấm Quét lại để chỉnh độ khó hoặc bấm thẳng Bắt đầu.`;
+        } else {
+          statusEl.innerHTML = `Bảng <strong style="color:var(--gold-light);">${renderMcFormattedText(dungeonGuiData.title || "Dungeon")}</strong> đang mở trực tiếp trên <strong>${esc(dungeonGuiData.username)}</strong> — bấm trực tiếp vào ô để đổi độ khó trong game:`;
+        }
       }
       grid.style.display = "grid";
       grid.innerHTML = slots.map((item, idx) => {
@@ -9633,7 +9668,7 @@
         if (!item) {
           return `<div class="mc-slot" title="Ô #${slotNum} trống"><span class="mc-slot-num">${slotNum}</span></div>`;
         }
-        const pane = isDecorativeGlassPane(item);
+        const pane = isDungeonDecorativePane(item);
         const vis = getMcItemVisual(item.item_id);
         const titleText = stripMcColors(item.custom_name || (vis.mcMeta ? vis.mcMeta.name : prettyItemName(item.item_id)));
         const shortLabel = prettyItemName(item.item_id).slice(0, 10);
@@ -9653,9 +9688,10 @@
       }).join("");
 
       if (pickedEl) {
-        if (dungeonDifficultySlot != null) {
+        if (dungeonLiveClicks.length > 0) {
+          const summary = dungeonLiveClicks.map((c) => `${esc(c.name || ("Ô #" + (c.slot + 1)))} • Ô #${c.slot + 1}`).join(" → ");
           pickedEl.style.display = "block";
-          pickedEl.innerHTML = `✓ Đã chọn độ khó: <strong style="color:var(--gold-light);">${esc(dungeonDifficultyName || ("Ô #" + (dungeonDifficultySlot + 1)))}</strong> • Ô #${dungeonDifficultySlot + 1} • Tự động bấm ô #23 để vào Dungeon Noel`;
+          pickedEl.innerHTML = `✓ Đã bấm trực tiếp trong game: <strong style="color:var(--gold-light);">${summary}</strong> • Bấm Bắt đầu để tự bấm ô #23 vào Dungeon Noel`;
         } else {
           pickedEl.style.display = "none";
         }
@@ -11000,23 +11036,80 @@
       const idx = parseInt(btn.getAttribute("data-dungeon-slot"), 10);
       const item = dungeonGuiData.slots[idx];
       if (!item) return hideFloatingMcTooltip();
-      showFloatingMcTooltip(item, idx, e.clientX, e.clientY, `Ô #${idx + 1} • Bấm để chọn độ khó này`);
+      showFloatingMcTooltip(item, idx, e.clientX, e.clientY, `Ô #${idx + 1} • Chuột trái bấm trong game • Chuột phải để chuột phải`);
     });
     $("dungeon-gui-grid").addEventListener("mouseleave", hideFloatingMcTooltip);
-    $("dungeon-gui-grid").addEventListener("click", (e) => {
+
+    async function handleDungeonGuiLiveClick(e, rightClick) {
       const btn = e.target.closest("[data-dungeon-slot]");
-      if (!btn || !dungeonGuiData) return;
+      if (!btn || !dungeonGuiData || dungeonClicking || dungeonScanning) return;
       const idx = parseInt(btn.getAttribute("data-dungeon-slot"), 10);
       const item = dungeonGuiData.slots[idx];
-      if (!item || isDecorativeGlassPane(item)) return;
+      if (!item || isDungeonDecorativePane(item)) return;
       const vis = getMcItemVisual(item.item_id);
-      dungeonDifficultySlot = idx;
-      dungeonDifficultyName = stripMcColors(item.custom_name || (vis.mcMeta ? vis.mcMeta.name : prettyItemName(item.item_id)));
-      renderDungeonGuiGrid();
-      toast(`Đã chọn độ khó: ${dungeonDifficultyName} • Ô #${idx + 1}`, "ok");
+      const itemName = stripMcColors(item.custom_name || (vis.mcMeta ? vis.mcMeta.name : prettyItemName(item.item_id)));
+      const statusEl = $("dungeon-scan-status");
+      dungeonClicking = true;
+      if (statusEl) {
+        statusEl.textContent = `⏳ Đang bấm ${rightClick ? "chuột phải" : "chuột trái"} ô #${idx + 1} • ${itemName} trực tiếp trong game...`;
+      }
+      try {
+        const res = await apiPost("/api/dungeon/click", {
+          account_id: dungeonGuiData.account_id,
+          map_id: dungeonSelectedMap || "noel",
+          slot: idx,
+          right_click: Boolean(rightClick),
+        });
+        dungeonGuiData = res.gui;
+        if (res.gui.teleported) {
+          dungeonLiveAccountId = null;
+          dungeonLiveClicks = [];
+          dungeonLiveScreenIdx = 0;
+          dungeonDifficultySlot = null;
+          dungeonDifficultyName = "";
+          renderDungeonGuiGrid();
+          toast(`❄ ${res.gui.username} đã vào Dungeon Map Noel! Bấm Bắt đầu để bot tự vượt 10 ải!`, "ok");
+        } else if (res.gui.menu_closed) {
+          dungeonLiveAccountId = null;
+          renderDungeonGuiGrid();
+          toast(`Đã bấm ô #${idx + 1} • bảng /dungeon đã đóng.`, "info");
+        } else {
+          dungeonLiveAccountId = res.gui.account_id;
+          dungeonDifficultySlot = idx;
+          dungeonDifficultyName = itemName;
+          const entry = { slot: idx, right_click: Boolean(rightClick), name: itemName, screen: dungeonLiveScreenIdx };
+          if (res.gui.screen_changed) {
+            dungeonLiveClicks.push(entry);
+            dungeonLiveScreenIdx += 1;
+          } else {
+            const last = dungeonLiveClicks[dungeonLiveClicks.length - 1];
+            if (last && last.screen === dungeonLiveScreenIdx && last.slot !== idx) {
+              dungeonLiveClicks[dungeonLiveClicks.length - 1] = entry;
+            } else if (dungeonLiveClicks.length < 6) {
+              dungeonLiveClicks.push(entry);
+            }
+          }
+          renderDungeonGuiGrid();
+          toast(`✓ Đã bấm ${itemName} • Ô #${idx + 1} trong game!`, "ok");
+        }
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Lỗi bấm ô #${idx + 1}: ${err.message}`;
+        toast(err.message, "err");
+      } finally {
+        dungeonClicking = false;
+      }
+    }
+
+    $("dungeon-gui-grid").addEventListener("click", (e) => handleDungeonGuiLiveClick(e, false));
+    $("dungeon-gui-grid").addEventListener("contextmenu", (e) => {
+      const btn = e.target.closest("[data-dungeon-slot]");
+      if (!btn) return;
+      e.preventDefault();
+      handleDungeonGuiLiveClick(e, true);
     });
+
     $("btn-dungeon-scan").addEventListener("click", async () => {
-      if (dungeonScanning) return;
+      if (dungeonScanning || dungeonClicking) return;
       const online = (appState?.statuses || []).filter((s) => s.connected);
       if (online.length === 0) {
         toast("Chưa có tài khoản online để warp Map 1 và quét /dungeon!", "err");
@@ -11024,13 +11117,17 @@
       }
       const pickedOnline = online.filter((s) => dungeonSelectedAccIds.has(s.id));
       const scannerAcc = pickedOnline[0] || online[0];
+      if (dungeonLiveAccountId && dungeonLiveAccountId !== scannerAcc.id) {
+        apiPost("/api/dungeon/close", { account_id: dungeonLiveAccountId }).catch(() => {});
+        dungeonLiveAccountId = null;
+      }
       const scanBtn = $("btn-dungeon-scan");
       const statusEl = $("dungeon-scan-status");
       dungeonScanning = true;
       scanBtn.disabled = true;
-      scanBtn.textContent = "⏳ Đang warp Map 1 & quét /dungeon...";
+      scanBtn.textContent = "⏳ Đang warp Map 1 & mở /dungeon...";
       if (statusEl) {
-        statusEl.textContent = `Đang đưa ${scannerAcc.username} về Map 1 và mở bảng /dungeon...`;
+        statusEl.textContent = `Đang đưa ${scannerAcc.username} về Map 1 và mở bảng /dungeon trực tiếp...`;
       }
       try {
         const res = await apiPost("/api/dungeon/scan", {
@@ -11038,10 +11135,17 @@
           map_id: dungeonSelectedMap || "noel",
         });
         dungeonGuiData = res.gui;
+        dungeonLiveClicks = [];
+        dungeonLiveScreenIdx = 0;
         dungeonDifficultySlot = null;
         dungeonDifficultyName = "";
+        dungeonLiveAccountId = res.gui.teleported || res.gui.menu_closed ? null : res.gui.account_id;
         renderDungeonGuiGrid();
-        toast(`Đã quét bảng /dungeon từ ${res.gui.username} — hãy bấm chọn độ khó!`, "ok");
+        if (res.gui.teleported) {
+          toast(`❄ ${res.gui.username} đã ở sẵn trong Dungeon Map Noel — có thể bấm Bắt đầu ngay!`, "ok");
+        } else {
+          toast(`Đã mở bảng /dungeon trên ${res.gui.username} — bấm trực tiếp vào ô độ khó để đổi trong game!`, "ok");
+        }
       } catch (err) {
         if (statusEl) statusEl.textContent = `Lỗi quét /dungeon: ${err.message}`;
         toast(err.message, "err");
@@ -11060,10 +11164,6 @@
           setToggleBtnState(btn, false, "❄ Bắt đầu Dungeon Noel", "⏹ Đang chạy Dungeon • Bấm để dừng");
           toast(res.count > 0 ? `Đã dừng Dungeon cho ${res.count} tài khoản.` : "Chưa có tài khoản nào đang chạy Dungeon.", "info");
         } catch (err) { toast(err.message, "err"); }
-        return;
-      }
-      if (dungeonDifficultySlot == null) {
-        toast("Hãy bấm Quét /dungeon rồi chọn 1 ô độ khó trước khi bắt đầu!", "err");
         return;
       }
       const f = (appState && appState.settings && appState.settings.farm) || {};
@@ -11094,13 +11194,21 @@
           skill_cooldown_secs: f.skill_cooldown_secs ?? 12,
           skill_range: f.skill_range ?? 12,
         });
+        const liveAccId = dungeonLiveAccountId;
         const res = await apiPost("/api/dungeon/start", {
           ids,
           map_id: dungeonSelectedMap || "noel",
           difficulty_slot: dungeonDifficultySlot,
           difficulty_name: dungeonDifficultyName,
+          difficulty_clicks: dungeonLiveClicks.map((c) => ({
+            slot: c.slot,
+            right_click: Boolean(c.right_click),
+            name: c.name || "",
+          })),
+          live_prepared_account_id: liveAccId,
           confirm_slot: 23,
         });
+        dungeonLiveAccountId = null;
         setToggleBtnState(btn, true, "❄ Bắt đầu Dungeon Noel", "⏹ Đang chạy Dungeon • Bấm để dừng");
         toast(`Đã bắt đầu Dungeon Map Noel cho ${res.count} tài khoản!`, "ok");
       } catch (err) { toast(err.message, "err"); }
