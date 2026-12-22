@@ -3894,7 +3894,7 @@ impl BotManager {
         }
 
         let (client, runner, session_id, username) = self.active_client(&req.account_id)?;
-        if is_currently_in_noel_dungeon(client.position(), &runner) {
+        if is_currently_in_noel_dungeon(&client, &runner) {
             return Ok(DungeonGuiDto {
                 account_id: req.account_id.clone(),
                 username: username.clone(),
@@ -4082,7 +4082,7 @@ impl BotManager {
             req.map_id.trim().to_ascii_lowercase()
         };
         let (client, runner, session_id, username) = self.active_client(&req.account_id)?;
-        if is_currently_in_noel_dungeon(client.position(), &runner) {
+        if is_currently_in_noel_dungeon(&client, &runner) {
             return Ok(DungeonGuiDto {
                 account_id: req.account_id.clone(),
                 username,
@@ -4167,7 +4167,8 @@ impl BotManager {
                 .lock()
                 .dungeon_bossbar_seen_at
                 .is_some_and(|t| Some(t) != prev_bossbar_at);
-            if is_in_noel_dungeon_area(cp)
+            if is_in_dungeon_dimension(&client)
+                || is_in_noel_dungeon_area(cp)
                 || got_new_bossbar
                 || (cp.distance_to(pos_before) > 35.0 && !is_at_sanh(cp) && !is_at_hub(cp))
             {
@@ -4195,7 +4196,8 @@ impl BotManager {
                         .lock()
                         .dungeon_bossbar_seen_at
                         .is_some_and(|t| Some(t) != prev_bossbar_at);
-                    if is_in_noel_dungeon_area(cp2)
+                    if is_in_dungeon_dimension(&client)
+                        || is_in_noel_dungeon_area(cp2)
                         || got_bb2
                         || (cp2.distance_to(pos_before) > 35.0
                             && !is_at_sanh(cp2)
@@ -4213,7 +4215,7 @@ impl BotManager {
             }
         }
 
-        if teleported || is_currently_in_noel_dungeon(client.position(), &runner) {
+        if teleported || is_currently_in_noel_dungeon(&client, &runner) {
             let p = client.position();
             self.log_acc(
                 &req.account_id,
@@ -16109,21 +16111,75 @@ const NOEL_PARKOUR_JUMPS: [(Coord, Coord); 7] = [
     ),
 ];
 
+const NOEL_BASE_SPAWN: Coord = Coord {
+    x: 2000.5,
+    y: 64.0,
+    z: 14017.5,
+};
+const NOEL_BASE_CENTER_X: f64 = 2120.0;
+const NOEL_BASE_CENTER_Z: f64 = 14140.0;
+
 const NOEL_BOSS_COORD: Coord = Coord {
     x: 2237.585,
     y: 55.0,
     z: 14125.534,
 };
 
+fn shift_noel_coord(base: Coord, dx: f64, dz: f64) -> Coord {
+    Coord {
+        x: base.x + dx,
+        y: base.y,
+        z: base.z + dz,
+    }
+}
+
+/// Computes the exact (ΔX, ΔZ) instance offset inside `minecraft:dungeon_world`.
+/// LuckyVN tiles each Noel Dungeon instance on a 512/1024/2048/4096-block grid
+/// (e.g. Instance #1 spawn ≈ (2000.5, 64, 14017.5), Instance #3 spawn ≈ (6096.5, 64, 14017.5) -> ΔX = +4096).
+fn compute_noel_instance_offset(pos: Vec3, just_spawned: bool) -> (f64, f64) {
+    let snap_512_x = ((pos.x - NOEL_BASE_CENTER_X) / 512.0).round() * 512.0;
+    let snap_512_z = ((pos.z - NOEL_BASE_CENTER_Z) / 512.0).round() * 512.0;
+    if just_spawned {
+        let raw_dx = pos.x - NOEL_BASE_SPAWN.x;
+        let raw_dz = pos.z - NOEL_BASE_SPAWN.z;
+        let dx = if (raw_dx - snap_512_x).abs() <= 20.0 {
+            snap_512_x
+        } else {
+            raw_dx.round()
+        };
+        let dz = if (raw_dz - snap_512_z).abs() <= 20.0 {
+            snap_512_z
+        } else {
+            raw_dz.round()
+        };
+        (dx, dz)
+    } else {
+        (snap_512_x, snap_512_z)
+    }
+}
+
+fn is_in_dungeon_dimension(bot: &Client) -> bool {
+    bot.get_component::<azalea::world::InstanceName>()
+        .is_some_and(|inst| inst.0.to_string().to_ascii_lowercase().contains("dungeon"))
+}
+
 fn is_in_noel_dungeon_area(pos: Vec3) -> bool {
     pos.z > 9000.0 && !is_at_hub(pos) && !is_on_map1_spawn_platform(pos)
 }
 
-fn is_currently_in_noel_dungeon(pos: Vec3, runner: &Arc<AccountRunner>) -> bool {
+fn is_currently_in_noel_dungeon(bot: &Client, runner: &Arc<AccountRunner>) -> bool {
+    if is_in_dungeon_dimension(bot) {
+        return true;
+    }
+    let pos = bot.position();
     if is_in_noel_dungeon_area(pos) {
         return true;
     }
     if is_at_hub(pos) || is_on_map1_spawn_platform(pos) {
+        return false;
+    }
+    // If client explicitly reports a non-dungeon world name and is outside dungeon coords, we left dungeon
+    if bot.get_component::<azalea::world::InstanceName>().is_some() {
         return false;
     }
     runner
@@ -16131,22 +16187,6 @@ fn is_currently_in_noel_dungeon(pos: Vec3, runner: &Arc<AccountRunner>) -> bool 
         .lock()
         .dungeon_bossbar_seen_at
         .is_some_and(|t| t.elapsed() < Duration::from_secs(18))
-}
-
-fn infer_noel_stage_from_pos(pos: Vec3) -> u8 {
-    if pos.distance_to(NOEL_BOSS_COORD.to_vec3()) < 32.0 {
-        return 10;
-    }
-    let mut best_stage = 1u8;
-    let mut best_dist = f64::MAX;
-    for &(st, coord, _) in &NOEL_STAGE_ANCHORS {
-        let d = pos.distance_to(coord.to_vec3());
-        if d < best_dist {
-            best_dist = d;
-            best_stage = st;
-        }
-    }
-    best_stage
 }
 
 fn extract_leading_u32(s: &str) -> Option<u32> {
@@ -16208,22 +16248,39 @@ fn parse_dungeon_hud_text(raw: &str, source: &str, rt: &mut AccountRuntimeInner)
         }
     }
 
-    // 2. Parse "Ải X/10" or "Ải X:" (from BossBar or Title)
+    // 2. Parse "Ải X/10" or "Ải X:" (from BossBar or Title) with strict word-boundary & delimiter checks
+    //    so unrelated words like "giải 9" or "loại 10" can NEVER falsely skip stages!
     for kw in ["ải ", "ai "] {
         let mut search_from = 0usize;
         while let Some(rel) = norm[search_from..].find(kw) {
-            let pos = search_from + rel + kw.len();
-            if let Some(stage_num) = extract_leading_u32(&norm[pos..])
+            let match_start = search_from + rel;
+            let pos = match_start + kw.len();
+            let boundary_ok = match_start == 0
+                || norm[..match_start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_alphabetic());
+            if boundary_ok
+                && let Some(stage_num) = extract_leading_u32(&norm[pos..])
                 && (1..=10).contains(&stage_num)
             {
-                let st = stage_num as u8;
-                let prev = rt.dungeon_stage.unwrap_or(0);
-                if st > prev || (prev == 0 && st >= 1) {
-                    rt.dungeon_stage = Some(st);
-                    rt.dungeon_stage_updated_at = Some(Instant::now());
-                    changed = true;
+                let rest = norm[pos..].trim_start();
+                let after_digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                let has_stage_delim = after_digits.starts_with("/10")
+                    || after_digits.starts_with(':')
+                    || after_digits.starts_with('/');
+                if has_stage_delim {
+                    let st = stage_num as u8;
+                    let prev = rt.dungeon_stage.unwrap_or(0);
+                    let is_authoritative_bb =
+                        source == "bossbar" && after_digits.starts_with("/10");
+                    if prev == 0 || st == prev + 1 || (is_authoritative_bb && st > prev) {
+                        rt.dungeon_stage = Some(st);
+                        rt.dungeon_stage_updated_at = Some(Instant::now());
+                        changed = true;
+                    }
+                    break;
                 }
-                break;
             }
             search_from = pos;
         }
@@ -16753,7 +16810,8 @@ fn spawn_dungeon_task(
             recent_bb,
         )
     };
-    let already_inside = is_in_noel_dungeon_area(bot.position())
+    let already_inside = is_in_dungeon_dimension(&bot)
+        || is_in_noel_dungeon_area(bot.position())
         || (prev_bossbar_recent
             && !is_at_hub(bot.position())
             && !is_on_map1_spawn_platform(bot.position()));
@@ -16768,9 +16826,15 @@ fn spawn_dungeon_task(
         rt.manual_idle = false;
         rt.dungeon_map = Some("noel".to_string());
         if already_inside {
-            let inferred = prev_stage.unwrap_or_else(|| infer_noel_stage_from_pos(bot.position()));
-            rt.dungeon_stage = Some(inferred);
-            rt.dungeon_stage_text = prev_stage_text.or_else(|| Some(format!("❄ Ải {inferred}/10")));
+            // Only resume mid-run if a fresh BossBar explicitly reported stage 1..=10; otherwise ALWAYS start at Stage 1!
+            let start_stage = if prev_bossbar_recent {
+                prev_stage.unwrap_or(1).clamp(1, 10)
+            } else {
+                1
+            };
+            rt.dungeon_stage = Some(start_stage);
+            rt.dungeon_stage_text =
+                prev_stage_text.or_else(|| Some(format!("❄ Ải {start_stage}/10")));
         } else {
             rt.dungeon_stage = Some(1);
             rt.dungeon_stage_text = Some("❄ Đang vào Dungeon Noel...".to_string());
@@ -16813,6 +16877,7 @@ async fn run_dungeon_stage_combat(
     current_stage: u8,
     anchor: Coord,
     is_boss_stage: bool,
+    allow_high_drop: bool,
 ) -> bool {
     let anchor_vec = anchor.to_vec3();
     let mut last_equip_check = Instant::now() - Duration::from_secs(10);
@@ -16830,7 +16895,7 @@ async fn run_dungeon_stage_combat(
             return false;
         }
 
-        if !is_currently_in_noel_dungeon(bot.position(), runner) {
+        if !is_currently_in_noel_dungeon(bot, runner) {
             stop_pathfinding_clean(bot).await;
             return false;
         }
@@ -16994,7 +17059,17 @@ async fn run_dungeon_stage_combat(
                 && last_mob_seen_at.elapsed() >= Duration::from_millis(750)
             {
                 let label = format!("điểm gốc Ải {current_stage} Dungeon Noel");
-                let _ = navigate_to_coord(bot, manager, runner, session_id, anchor, 1.3, &label).await;
+                let _ = navigate_to_coord_opts(
+                    bot,
+                    manager,
+                    runner,
+                    session_id,
+                    anchor,
+                    1.3,
+                    &label,
+                    allow_high_drop,
+                )
+                .await;
                 loop_delay = Duration::from_millis(160);
             } else {
                 loop_delay = Duration::from_millis(220);
@@ -17018,7 +17093,7 @@ async fn open_dungeon_menu_fresh(
     acc_id: &str,
     username: &str,
 ) -> OpenDungeonMenuStatus {
-    if is_currently_in_noel_dungeon(bot.position(), runner) {
+    if is_currently_in_noel_dungeon(bot, runner) {
         return OpenDungeonMenuStatus::AlreadyInDungeon;
     }
     let h_old = bot.get_inventory();
@@ -17056,7 +17131,7 @@ async fn open_dungeon_menu_fresh(
             runner.inner.lock().waiting_for_warp_menu = prev_waiting_warp;
             return OpenDungeonMenuStatus::Cancelled;
         }
-        if is_currently_in_noel_dungeon(bot.position(), runner) {
+        if is_currently_in_noel_dungeon(bot, runner) {
             runner.inner.lock().waiting_for_warp_menu = prev_waiting_warp;
             return OpenDungeonMenuStatus::AlreadyInDungeon;
         }
@@ -17111,7 +17186,7 @@ async fn replay_dungeon_difficulty_clicks(
         if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
             return false;
         }
-        if is_currently_in_noel_dungeon(bot.position(), runner) {
+        if is_currently_in_noel_dungeon(bot, runner) {
             return true;
         }
         let is_last_step = step_idx + 1 == difficulty_clicks.len();
@@ -17196,7 +17271,7 @@ async fn replay_dungeon_difficulty_clicks(
             if !runner.is_session_valid(bot, session_id) || runner.is_task_cancelled() {
                 return false;
             }
-            if is_currently_in_noel_dungeon(bot.position(), runner) {
+            if is_currently_in_noel_dungeon(bot, runner) {
                 return true;
             }
             let updated = bot.get_component::<Inventory>().is_some_and(|inv| {
@@ -17274,7 +17349,8 @@ async fn run_noel_dungeon_flow(
     };
 
     // STEP 1: Enter Noel Dungeon (skip completely if ALREADY inside Dungeon!)
-    if is_currently_in_noel_dungeon(bot.position(), &runner) {
+    let mut just_entered_dungeon = false;
+    if is_currently_in_noel_dungeon(&bot, &runner) {
         let h_any = bot.get_inventory();
         if h_any.id() != 0 {
             h_any.close();
@@ -17371,9 +17447,7 @@ async fn run_noel_dungeon_flow(
                 }
             }
 
-            if !is_currently_in_noel_dungeon(bot.position(), &runner)
-                && !difficulty_clicks.is_empty()
-            {
+            if !is_currently_in_noel_dungeon(&bot, &runner) && !difficulty_clicks.is_empty() {
                 if !replay_dungeon_difficulty_clicks(
                     &bot,
                     &manager,
@@ -17392,7 +17466,7 @@ async fn run_noel_dungeon_flow(
             }
         }
 
-        let mut entered_dungeon = is_currently_in_noel_dungeon(bot.position(), &runner);
+        let mut entered_dungeon = is_currently_in_noel_dungeon(&bot, &runner);
         let mut last_clicked_slot_1based = confirm_slot + 1;
         let mut last_clicked_label = String::new();
         let mut last_menu_summary = String::new();
@@ -17406,7 +17480,7 @@ async fn run_noel_dungeon_flow(
                     cleanup(&manager, &runner, session_id, &bot);
                     return;
                 }
-                if is_currently_in_noel_dungeon(bot.position(), &runner) {
+                if is_currently_in_noel_dungeon(&bot, &runner) {
                     entered_dungeon = true;
                     break;
                 }
@@ -17425,7 +17499,7 @@ async fn run_noel_dungeon_flow(
                             return;
                         }
                         let cp = bot.position();
-                        if is_currently_in_noel_dungeon(cp, &runner)
+                        if is_currently_in_noel_dungeon(&bot, &runner)
                             || (cp.distance_to(pos_before_enter) > 40.0
                                 && !is_at_sanh(cp)
                                 && !is_at_hub(cp))
@@ -17529,7 +17603,8 @@ async fn run_noel_dungeon_flow(
                         .lock()
                         .dungeon_bossbar_seen_at
                         .is_some_and(|t| Some(t) != prev_bb);
-                    if is_in_noel_dungeon_area(cp)
+                    if is_in_dungeon_dimension(&bot)
+                        || is_in_noel_dungeon_area(cp)
                         || got_new_bb
                         || (cp.distance_to(pos_before_enter) > 40.0
                             && !is_at_sanh(cp)
@@ -17547,10 +17622,10 @@ async fn run_noel_dungeon_flow(
 
         if entered_dungeon {
             // Wait briefly for post-teleport landing position & chunks to stabilize
-            sleep(Duration::from_millis(450)).await;
+            sleep(Duration::from_millis(500)).await;
         }
 
-        let arrived_ok = entered_dungeon || is_currently_in_noel_dungeon(bot.position(), &runner);
+        let arrived_ok = entered_dungeon || is_currently_in_noel_dungeon(&bot, &runner);
         if !arrived_ok {
             let h_c = bot.get_inventory();
             if h_c.id() != 0 {
@@ -17570,6 +17645,8 @@ async fn run_noel_dungeon_flow(
             return;
         }
 
+        just_entered_dungeon = true;
+
         let chunk_wait = Instant::now() + Duration::from_millis(1600);
         while Instant::now() < chunk_wait {
             let cp = bot.position();
@@ -17585,35 +17662,69 @@ async fn run_noel_dungeon_flow(
             sleep(Duration::from_millis(100)).await;
         }
 
+        // Fresh dungeon entry always begins strictly at Stage 1
+        {
+            let mut rt = runner.inner.lock();
+            rt.dungeon_stage = Some(1);
+            rt.dungeon_completed = false;
+        }
+
         let cp = bot.position();
         manager.log_acc(
             &acc_id,
             &username,
             "success",
             format!(
-                "❄ Đã vào Dungeon Map Noel ({:.1}, {:.0}, {:.1})! Bắt đầu vượt 10 ải tự động...",
+                "❄ Đã vào Dungeon Map Noel ({:.1}, {:.0}, {:.1})! Bắt đầu vượt 10 ải theo thứ tự 1 → 10...",
                 cp.x, cp.y, cp.z
             ),
         );
     }
 
-    // STEP 2: Stages 1 -> 9 (Stage 5 & 6 share the exact same anchor!)
-    let mut stage: u8 = runner.inner.lock().dungeon_stage.unwrap_or(1).clamp(1, 10);
+    // Calibrate per-instance (ΔX, ΔZ) offset inside `minecraft:dungeon_world`
+    // (each Noel Dungeon instance is placed on a 512/1024/2048/4096-block grid, e.g. +4096 on X!)
+    let entry_pos = bot.position();
+    let (inst_dx, inst_dz) = compute_noel_instance_offset(entry_pos, just_entered_dungeon);
+    let stage1_shifted = shift_noel_coord(NOEL_STAGE_ANCHORS[0].1, inst_dx, inst_dz);
+    manager.log_acc(
+        &acc_id,
+        &username,
+        "system",
+        format!(
+            "❄ Hiệu chỉnh tọa độ instance Dungeon Noel: vị trí ({:.1}, {:.0}, {:.1}) • offset (ΔX {:+.0}, ΔZ {:+.0}) → Ải 1 = ({:.1}, {:.0}, {:.1})",
+            entry_pos.x,
+            entry_pos.y,
+            entry_pos.z,
+            inst_dx,
+            inst_dz,
+            stage1_shifted.x,
+            stage1_shifted.y,
+            stage1_shifted.z
+        ),
+    );
+
+    // STEP 2: Strict sequential Stages 1 -> 2 -> ... -> 9 (Stage 5 & 6 share the exact same anchor!)
+    let mut stage: u8 = if just_entered_dungeon {
+        1
+    } else {
+        runner.inner.lock().dungeon_stage.unwrap_or(1).clamp(1, 10)
+    };
     let mut last_stage_anchor: Option<Coord> = None;
 
     while stage <= 9 {
         if !runner.is_session_valid(&bot, session_id)
             || runner.is_task_cancelled()
-            || !is_currently_in_noel_dungeon(bot.position(), &runner)
+            || !is_currently_in_noel_dungeon(&bot, &runner)
         {
             break;
         }
 
-        let Some(&(_, anchor, allow_high_drop)) =
+        let Some(&(_, base_anchor, allow_high_drop)) =
             NOEL_STAGE_ANCHORS.iter().find(|(s, _, _)| *s == stage)
         else {
             break;
         };
+        let anchor = shift_noel_coord(base_anchor, inst_dx, inst_dz);
 
         {
             let mut rt = runner.inner.lock();
@@ -17653,23 +17764,35 @@ async fn run_noel_dungeon_flow(
                 ),
             );
             let label = format!("Ải {stage} Dungeon Noel");
-            let _ = navigate_to_coord_opts(
-                &bot,
-                &manager,
-                &runner,
-                session_id,
-                anchor,
-                1.4,
-                &label,
-                allow_high_drop,
-            )
-            .await;
+            for nav_try in 1..=2 {
+                if !runner.is_session_valid(&bot, session_id)
+                    || runner.is_task_cancelled()
+                    || !is_currently_in_noel_dungeon(&bot, &runner)
+                {
+                    break;
+                }
+                let reached = navigate_to_coord_opts(
+                    &bot,
+                    &manager,
+                    &runner,
+                    session_id,
+                    anchor,
+                    1.4,
+                    &label,
+                    allow_high_drop,
+                )
+                .await;
+                if reached || bot.position().distance_to(anchor.to_vec3()) <= 4.5 || nav_try == 2 {
+                    break;
+                }
+                sleep(Duration::from_millis(350)).await;
+            }
         }
         last_stage_anchor = Some(anchor);
 
         if !runner.is_session_valid(&bot, session_id)
             || runner.is_task_cancelled()
-            || !is_currently_in_noel_dungeon(bot.position(), &runner)
+            || !is_currently_in_noel_dungeon(&bot, &runner)
         {
             break;
         }
@@ -17684,20 +17807,19 @@ async fn run_noel_dungeon_flow(
             stage,
             anchor,
             false,
+            allow_high_drop,
         )
         .await;
         if !advanced {
             break;
         }
 
-        let (hud_stage, hud_completed) = {
-            let rt = runner.inner.lock();
-            (rt.dungeon_stage.unwrap_or(stage + 1), rt.dungeon_completed)
-        };
+        let hud_completed = runner.inner.lock().dungeon_completed;
         if hud_completed {
             break;
         }
-        let next_stage = hud_stage.max(stage + 1).min(10);
+        // Strictly advance one stage at a time: 1 -> 2 -> 3 -> ... -> 10
+        let next_stage = (stage + 1).min(10);
         manager.log_acc(
             &acc_id,
             &username,
@@ -17707,11 +17829,22 @@ async fn run_noel_dungeon_flow(
         stage = next_stage;
     }
 
-    // STEP 3: Stage 10 — Parkour (7 jumps) -> Boss at (2237.585, 55, 14125.534)
+    // STEP 3: Stage 10 — Parkour (7 jumps) -> Boss (shifted by inst_dx, inst_dz!)
+    let boss_coord = shift_noel_coord(NOEL_BOSS_COORD, inst_dx, inst_dz);
+    let parkour_jumps: Vec<(Coord, Coord)> = NOEL_PARKOUR_JUMPS
+        .iter()
+        .map(|&(tk, ld)| {
+            (
+                shift_noel_coord(tk, inst_dx, inst_dz),
+                shift_noel_coord(ld, inst_dx, inst_dz),
+            )
+        })
+        .collect();
+
     if stage == 10
         && runner.is_session_valid(&bot, session_id)
         && !runner.is_task_cancelled()
-        && is_currently_in_noel_dungeon(bot.position(), &runner)
+        && is_currently_in_noel_dungeon(&bot, &runner)
         && !runner.inner.lock().dungeon_completed
     {
         {
@@ -17723,7 +17856,7 @@ async fn run_noel_dungeon_flow(
         }
         manager.emit_state();
 
-        let boss_vec = NOEL_BOSS_COORD.to_vec3();
+        let boss_vec = boss_coord.to_vec3();
         if bot.position().distance_to(boss_vec) > 18.0 {
             manager.log_acc(
                 &acc_id,
@@ -17735,10 +17868,10 @@ async fn run_noel_dungeon_flow(
 
             let mut jump_idx: usize = 0;
             let mut total_attempts: u32 = 0;
-            while jump_idx < NOEL_PARKOUR_JUMPS.len() && total_attempts < 28 {
+            while jump_idx < parkour_jumps.len() && total_attempts < 28 {
                 if !runner.is_session_valid(&bot, session_id)
                     || runner.is_task_cancelled()
-                    || !is_currently_in_noel_dungeon(bot.position(), &runner)
+                    || !is_currently_in_noel_dungeon(&bot, &runner)
                     || runner.inner.lock().dungeon_completed
                 {
                     break;
@@ -17748,14 +17881,14 @@ async fn run_noel_dungeon_flow(
                 }
 
                 let p_now = bot.position();
-                let (_, land_coord) = NOEL_PARKOUR_JUMPS[jump_idx];
+                let (_, land_coord) = parkour_jumps[jump_idx];
                 if p_now.z < land_coord.z - 0.8 && p_now.y >= land_coord.y - 0.8 {
                     jump_idx += 1;
                     continue;
                 }
 
                 total_attempts += 1;
-                let (takeoff, landing) = NOEL_PARKOUR_JUMPS[jump_idx];
+                let (takeoff, landing) = parkour_jumps[jump_idx];
                 manager.log_acc(
                     &acc_id,
                     &username,
@@ -17763,7 +17896,7 @@ async fn run_noel_dungeon_flow(
                     format!(
                         "🏃 Parkour {}/{}: lấy đà ({:.2}, {:.0}, {:.2}) → nhảy sang ({:.2}, {:.0}, {:.2})...",
                         jump_idx + 1,
-                        NOEL_PARKOUR_JUMPS.len(),
+                        parkour_jumps.len(),
                         takeoff.x,
                         takeoff.y,
                         takeoff.z,
@@ -17794,7 +17927,7 @@ async fn run_noel_dungeon_flow(
                     let cp = bot.position();
                     let mut best_j = 0usize;
                     let mut best_d = f64::MAX;
-                    for (j, (tk, _)) in NOEL_PARKOUR_JUMPS.iter().enumerate() {
+                    for (j, (tk, _)) in parkour_jumps.iter().enumerate() {
                         let d = cp.distance_to(tk.to_vec3());
                         if d < best_d {
                             best_d = d;
@@ -17822,7 +17955,7 @@ async fn run_noel_dungeon_flow(
 
         if runner.is_session_valid(&bot, session_id)
             && !runner.is_task_cancelled()
-            && is_currently_in_noel_dungeon(bot.position(), &runner)
+            && is_currently_in_noel_dungeon(&bot, &runner)
             && !runner.inner.lock().dungeon_completed
         {
             manager.log_acc(
@@ -17831,7 +17964,7 @@ async fn run_noel_dungeon_flow(
                 "system",
                 format!(
                     "👹 Đã vượt Parkour — di chuyển tới Boss Ải 10 ({:.3}, {:.0}, {:.3})!",
-                    NOEL_BOSS_COORD.x, NOEL_BOSS_COORD.y, NOEL_BOSS_COORD.z
+                    boss_coord.x, boss_coord.y, boss_coord.z
                 ),
             );
             let _ = navigate_to_coord(
@@ -17839,7 +17972,7 @@ async fn run_noel_dungeon_flow(
                 &manager,
                 &runner,
                 session_id,
-                NOEL_BOSS_COORD,
+                boss_coord,
                 1.5,
                 "Boss Ải 10 Dungeon Noel",
             )
@@ -17847,7 +17980,7 @@ async fn run_noel_dungeon_flow(
 
             if runner.is_session_valid(&bot, session_id)
                 && !runner.is_task_cancelled()
-                && is_currently_in_noel_dungeon(bot.position(), &runner)
+                && is_currently_in_noel_dungeon(&bot, &runner)
             {
                 manager.log_acc(
                     &acc_id,
@@ -17863,8 +17996,9 @@ async fn run_noel_dungeon_flow(
                     &acc_id,
                     &username,
                     10,
-                    NOEL_BOSS_COORD,
+                    boss_coord,
                     true,
+                    false,
                 )
                 .await;
             }
