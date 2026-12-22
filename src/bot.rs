@@ -3277,11 +3277,11 @@ impl BotManager {
     pub fn update_farm_settings(&self, mut farm: FarmSettings) -> Result<FarmSettings, String> {
         farm.attack_range = farm.attack_range.clamp(1.5, 6.0);
         farm.attacks_per_sec = farm.attacks_per_sec.clamp(0.5, 20.0);
-        farm.max_targets_per_tick = farm.max_targets_per_tick.clamp(1, 5);
+        farm.max_targets_per_tick = farm.max_targets_per_tick.clamp(1, 20);
         farm.chase_range = farm.chase_range.clamp(4.0, 32.0);
         farm.boss_chase_range = farm.boss_chase_range.clamp(4.0, 36.0);
         farm.dungeon_chase_range = farm.dungeon_chase_range.clamp(4.0, 45.0);
-        farm.skill_cooldown_secs = farm.skill_cooldown_secs.clamp(1.0, 120.0);
+        farm.skill_cooldown_secs = farm.skill_cooldown_secs.clamp(0.25, 120.0);
         farm.skill_range = farm.skill_range.clamp(2.0, 32.0);
         farm.target_filter = farm.target_filter.trim().to_string();
         if !matches!(
@@ -7937,6 +7937,7 @@ fn start_position_watchdog(bot: Client, manager: Arc<BotManager>, runner: Arc<Ac
                                     0.9,
                                     &map_clone.name,
                                     false,
+                                    false,
                                 )
                                 .await
                             } else {
@@ -8216,6 +8217,50 @@ fn trigger_death_recovery(
     if runner.is_shutting_down() {
         return;
     }
+
+    // Inside Dungeon (`minecraft:dungeon_world`), LuckyVN auto-respawns players at the Checkpoint after 5s!
+    // NEVER abort the Dungeon task or send `/hub` when dying inside Dungeon!
+    let in_dungeon = {
+        let rt = runner.inner.lock();
+        rt.phase == "dungeon" || rt.dungeon_map.is_some()
+    } || is_in_dungeon_dimension(&bot);
+    if in_dungeon {
+        let (should_log, sid) = {
+            let mut rt = runner.inner.lock();
+            let ok = rt
+                .last_death_recovery_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            if ok {
+                rt.last_death_recovery_at = Some(Instant::now());
+            }
+            (ok, rt.session_id)
+        };
+        if should_log {
+            manager.log_acc(
+                &runner.account_id,
+                &username,
+                "warn",
+                "💀 Bot bị hạ trong Dungeon — chờ server hồi sinh tại Checkpoint (5s) để tự đi tiếp ải hiện tại!",
+            );
+            let bot_c = bot.clone();
+            let rnr_c = Arc::clone(&runner);
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(1100)).await;
+                if !rnr_c.is_session_valid(&bot_c, sid) {
+                    return;
+                }
+                let still_dead = bot_c.get_component::<Dead>().is_some()
+                    || bot_c.get_component::<Health>().is_some_and(|h| *h <= 0.0);
+                if still_dead {
+                    bot_c.write_packet(ServerboundClientCommand {
+                        action: ClientCommandAction::PerformRespawn,
+                    });
+                }
+            });
+        }
+        return;
+    }
+
     let (should_recover, sid, resume_boss_map) = {
         let mut rt = runner.inner.lock();
         let ok = rt
@@ -10284,6 +10329,7 @@ async fn di_vao_khu_afk(
             afk_spot,
             0.9,
             "vị trí AFK",
+            false,
             false,
         )
         .await
@@ -13816,16 +13862,30 @@ fn is_holding_sword(bot: &Client) -> bool {
     kind_path(stack.kind()).ends_with("_sword")
 }
 
-fn right_click_held_item(bot: &Client) {
+fn right_click_held_item_at(bot: &Client, target: Option<Vec3>) {
+    let aim_override = target.map(|t| {
+        let p = bot.position();
+        let dx = t.x - p.x;
+        let dy = t.y - (p.y + 1.62);
+        let dz = t.z - p.z;
+        let horiz = (dx * dx + dz * dz).sqrt().max(1e-6);
+        let yaw = (-dx).atan2(dz).to_degrees() as f32;
+        let pitch = (-dy).atan2(horiz).to_degrees().clamp(-90.0, 90.0) as f32;
+        (yaw, pitch)
+    });
+    if let Some((yaw, pitch)) = aim_override {
+        let _ = bot.set_direction(yaw, pitch);
+    }
     let mut ecs = bot.ecs.lock();
     let seq = ecs
         .get_mut::<BlockStatePredictionHandler>(bot.entity)
         .map(|mut h| h.start_predicting())
         .unwrap_or(0);
-    let (y_rot, x_rot) = ecs
-        .get::<LookDirection>(bot.entity)
-        .map(|d| (d.y_rot(), d.x_rot()))
-        .unwrap_or((0.0, 0.0));
+    let (y_rot, x_rot) = aim_override.unwrap_or_else(|| {
+        ecs.get::<LookDirection>(bot.entity)
+            .map(|d| (d.y_rot(), d.x_rot()))
+            .unwrap_or((0.0, 0.0))
+    });
     ecs.trigger(SendGamePacketEvent::new(
         bot.entity,
         ServerboundUseItem {
@@ -13835,6 +13895,11 @@ fn right_click_held_item(bot: &Client) {
             x_rot,
         },
     ));
+}
+
+#[allow(dead_code)]
+fn right_click_held_item(bot: &Client) {
+    right_click_held_item_at(bot, None);
 }
 
 fn start_farm_killaura(
@@ -14042,25 +14107,31 @@ fn start_farm_killaura(
                 }
             }
 
-            // Auto Skill (Lava): right-click while holding a sword whenever a nearby mob spawns
+            // Auto Skill (Lava): instant zero-lag aimed right-click while holding a sword whenever a nearby mob spawns
             if farm.auto_skill
                 && let Some((skill_target, skill_dist)) = nearest_skill
             {
-                let cd = Duration::from_secs_f64(farm.skill_cooldown_secs.clamp(1.0, 120.0));
+                let cd = Duration::from_secs_f64(farm.skill_cooldown_secs.clamp(0.25, 120.0));
                 if last_skill_at.elapsed() >= cd && is_holding_sword(&bot) {
-                    if farm.look_at_target {
-                        bot.look_at(skill_target.pos);
-                    }
-                    right_click_held_item(&bot);
+                    let aim = if farm.look_at_target {
+                        Some(Vec3::new(
+                            skill_target.pos.x,
+                            skill_target.pos.y + 0.95,
+                            skill_target.pos.z,
+                        ))
+                    } else {
+                        None
+                    };
+                    right_click_held_item_at(&bot, aim);
                     last_skill_at = Instant::now();
                     mgr.log_acc(
                         &acc.id,
                         &acc.username,
                         "system",
                         format!(
-                            "🔥 Auto Skill (Lava): chuột phải kiếm vào quái (cách {:.1}m • hồi chiêu {:.0}s).",
+                            "🔥 Auto Skill: chuột phải kiếm vào quái (cách {:.1}m • hồi chiêu {:.1}s).",
                             skill_dist,
-                            farm.skill_cooldown_secs.clamp(1.0, 120.0)
+                            farm.skill_cooldown_secs.clamp(0.25, 120.0)
                         ),
                     );
                 }
@@ -14083,10 +14154,10 @@ fn start_farm_killaura(
                 let cooldown_ok = !farm.use_attack_cooldown || bot.attack_cooldown_remaining_ticks() == 0;
 
                 if last_attack_at.elapsed() >= min_interval && cooldown_ok {
-                    let count = farm.max_targets_per_tick.clamp(1, 5);
+                    let count = farm.max_targets_per_tick.clamp(1, 20);
                     for (target, _, _) in in_range.into_iter().take(count) {
                         if farm.look_at_target {
-                            bot.look_at(target.pos);
+                            bot.look_at(Vec3::new(target.pos.x, target.pos.y + 0.9, target.pos.z));
                         }
                         bot.attack(target.entity);
                     }
@@ -15102,9 +15173,12 @@ async fn navigate_to_water_target(
     arrival_radius: f64,
     label: &str,
     allow_high_drop: bool,
+    hold_shift_to_dive: bool,
 ) -> bool {
     if allow_high_drop {
-        bot.set_anti_knockback(true, 0.0, 0.0);
+        // Keep vertical velocity scale = 1.0 when Shift-diving (Map 6 Ocean) so server dive boost is never blocked!
+        let v_scale = if hold_shift_to_dive { 1.0 } else { 0.0 };
+        bot.set_anti_knockback(true, 0.0, v_scale);
     }
 
     let reached = async {
@@ -15203,6 +15277,7 @@ async fn navigate_to_water_target(
         let mut last_progress_at = Instant::now();
         let mut dry_stuck_since: Option<Instant> = None;
         let mut detour_count: u8 = 0;
+        let mut logged_shift_dive = false;
         let mut ok = false;
 
         while started.elapsed() < Duration::from_secs(45) {
@@ -15213,6 +15288,7 @@ async fn navigate_to_water_target(
             let horiz = ((pos.x - dest_vec.x).powi(2) + (pos.z - dest_vec.z).powi(2)).sqrt();
             let dy = (pos.y - dest_vec.y).abs();
             if horiz <= arrival_radius && dy <= 1.6 {
+                bot.set_crouching(false);
                 bot.walk(WalkDirection::None);
                 disable_sprint(bot);
                 sleep(Duration::from_millis(120)).await;
@@ -15228,16 +15304,36 @@ async fn navigate_to_water_target(
 
             if is_bot_in_water(bot) {
                 dry_stuck_since = None;
+                let need_dive_down = pos.y > dest_vec.y + 0.55;
+                if hold_shift_to_dive && need_dive_down {
+                    bot.set_crouching(true);
+                    if !logged_shift_dive {
+                        logged_shift_dive = true;
+                        if let Some(acc) = manager.get_account(&runner.account_id) {
+                            manager.log_acc(
+                                &acc.id,
+                                &acc.username,
+                                "system",
+                                "🤿 Đã xuống nước Map 6 — đang giữ Shift để lặn xuống vị trí Boss nhanh hơn...",
+                            );
+                        }
+                    }
+                } else {
+                    bot.set_crouching(false);
+                }
+
                 if horiz <= 0.35 {
                     bot.walk(WalkDirection::None);
                     disable_sprint(bot);
                     if pos.y < dest_vec.y - 0.35 {
                         bot.jump();
                     }
-                } else if pos.y > dest_vec.y + 0.6 {
-                    // Above target depth -> look down & dive smoothly WITHOUT jumping!
+                } else if need_dive_down {
+                    // Above target depth -> look down & dive smoothly WITHOUT jumping (holding Shift on Map 6!)
                     bot.look_at(Vec3::new(dest_vec.x, dest_vec.y, dest_vec.z));
-                    if horiz > 2.5 {
+                    if hold_shift_to_dive {
+                        bot.walk(WalkDirection::Forward);
+                    } else if horiz > 2.5 {
                         bot.sprint(SprintDirection::Forward);
                     } else {
                         bot.walk(WalkDirection::Forward);
@@ -15266,6 +15362,7 @@ async fn navigate_to_water_target(
                 }
             } else {
                 // Still dry on shore / pool rim / dock -> walk/sprint straight toward water & hop curbs
+                bot.set_crouching(false);
                 bot.look_at(Vec3::new(dest_vec.x, pos.y + 0.8, dest_vec.z));
                 if horiz > 3.5 && has_clear_water_ahead(bot, dest_vec, 12.0) {
                     bot.sprint(SprintDirection::Forward);
@@ -15330,14 +15427,18 @@ async fn navigate_to_water_target(
             sleep(Duration::from_millis(60)).await;
         }
 
+        bot.set_crouching(false);
         bot.walk(WalkDirection::None);
         disable_sprint(bot);
         ok
     }
     .await;
 
-    if allow_high_drop && runner.is_session_valid(bot, session_id) {
-        bot.set_anti_knockback(manager.get_settings().anti_knockback_enabled, 0.0, 0.0);
+    if runner.is_session_valid(bot, session_id) {
+        bot.set_crouching(false);
+        if allow_high_drop {
+            bot.set_anti_knockback(manager.get_settings().anti_knockback_enabled, 0.0, 0.0);
+        }
     }
     reached
 }
@@ -15704,6 +15805,7 @@ async fn run_boss_farm_flow(
             1.4,
             route.boss_map_label,
             true,
+            true,
         )
         .await
     } else {
@@ -15830,16 +15932,22 @@ async fn run_boss_farm_flow(
             }
         }
 
-        // Optional Auto Skill (Lava)
+        // Optional Auto Skill (zero-lag aimed cast)
         if farm.auto_skill
             && let Some(skill_target) = nearest_skill
         {
-            let cd = Duration::from_secs_f64(farm.skill_cooldown_secs.clamp(1.0, 120.0));
+            let cd = Duration::from_secs_f64(farm.skill_cooldown_secs.clamp(0.25, 120.0));
             if last_skill_at.elapsed() >= cd && is_holding_sword(&bot) {
-                if farm.look_at_target {
-                    bot.look_at(skill_target.pos);
-                }
-                right_click_held_item(&bot);
+                let aim = if farm.look_at_target {
+                    Some(Vec3::new(
+                        skill_target.pos.x,
+                        skill_target.pos.y + 0.95,
+                        skill_target.pos.z,
+                    ))
+                } else {
+                    None
+                };
+                right_click_held_item_at(&bot, aim);
                 last_skill_at = Instant::now();
             }
         }
@@ -15854,6 +15962,7 @@ async fn run_boss_farm_flow(
                 chasing = false;
             }
             if route.underwater {
+                bot.set_crouching(false);
                 bot.walk(WalkDirection::None);
             }
             engaged_boss = true;
@@ -15871,10 +15980,10 @@ async fn run_boss_farm_flow(
             let cooldown_ok =
                 !farm.use_attack_cooldown || bot.attack_cooldown_remaining_ticks() == 0;
             if last_attack_at.elapsed() >= min_interval && cooldown_ok {
-                let count = farm.max_targets_per_tick.clamp(1, 5);
+                let count = farm.max_targets_per_tick.clamp(1, 20);
                 for target in in_range.into_iter().take(count) {
                     if farm.look_at_target {
-                        bot.look_at(target.pos);
+                        bot.look_at(Vec3::new(target.pos.x, target.pos.y + 0.9, target.pos.z));
                     }
                     bot.attack(target.entity);
                 }
@@ -15905,15 +16014,22 @@ async fn run_boss_farm_flow(
                 }
                 bot.look_at(target.pos);
                 if is_bot_in_water(&bot) {
-                    if target.dist > 4.0 {
-                        bot.sprint(SprintDirection::Forward);
-                    } else {
+                    if bot.position().y > target.pos.y + 0.55 {
+                        bot.set_crouching(true);
                         bot.walk(WalkDirection::Forward);
-                    }
-                    if bot.position().y < target.pos.y - 0.4 {
-                        bot.jump();
+                    } else {
+                        bot.set_crouching(false);
+                        if target.dist > 4.0 {
+                            bot.sprint(SprintDirection::Forward);
+                        } else {
+                            bot.walk(WalkDirection::Forward);
+                        }
+                        if bot.position().y < target.pos.y - 0.4 {
+                            bot.jump();
+                        }
                     }
                 } else {
+                    bot.set_crouching(false);
                     if target.dist > 4.0 {
                         bot.sprint(SprintDirection::Forward);
                     } else {
@@ -15945,6 +16061,7 @@ async fn run_boss_farm_flow(
                 chasing = false;
             }
             if route.underwater {
+                bot.set_crouching(false);
                 bot.walk(WalkDirection::None);
             }
             let cur = bot.position();
@@ -15972,6 +16089,7 @@ async fn run_boss_farm_flow(
                         route.boss_anchor,
                         1.3,
                         route.boss_map_label,
+                        true,
                         true,
                     )
                     .await;
@@ -16052,6 +16170,9 @@ async fn run_boss_farm_flow(
         }
     }
 
+    if runner.is_session_valid(&bot, session_id) {
+        bot.set_crouching(false);
+    }
     stop_pathfinding_clean(&bot).await;
     let mut rt = runner.inner.lock();
     if rt.session_id == session_id {
@@ -16400,7 +16521,7 @@ fn is_valid_dungeon_entity(
     let dx = ent.pos.x - anchor.x;
     let dz = ent.pos.z - anchor.z;
     let dy = (ent.pos.y - anchor.y).abs();
-    (dx * dx + dz * dz).sqrt() <= max_radius && dy <= 18.0
+    (dx * dx + dz * dz).sqrt() <= max_radius && dy <= 9.5
 }
 
 fn is_glass_pane_stack(stack: &ItemStack) -> bool {
@@ -16864,8 +16985,350 @@ fn spawn_dungeon_task(
     runner.inner.lock().active_task_handle = Some(handle);
 }
 
-/// Runs multi-target Kill Aura + Auto Skill + separated Dungeon Chase at `anchor`
-/// until either `rt.dungeon_stage > current_stage`, `rt.dungeon_completed`, or the bot leaves Dungeon.
+/// Wait cleanly if the bot is dead in Dungeon (LuckyVN auto-respawns at Checkpoint in ~5s).
+/// Returns `false` if session ended/cancelled/left Dungeon.
+async fn wait_dungeon_checkpoint_respawn(
+    bot: &Client,
+    runner: &Arc<AccountRunner>,
+    session_id: u64,
+) -> bool {
+    let is_dead_now = bot.get_component::<Dead>().is_some()
+        || bot.get_component::<Health>().is_some_and(|h| *h <= 0.0);
+    if !is_dead_now {
+        return true;
+    }
+    stop_pathfinding_clean(bot).await;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        sleep(Duration::from_millis(200)).await;
+        if !runner.is_session_valid(bot, session_id)
+            || runner.is_task_cancelled()
+            || !is_currently_in_noel_dungeon(bot, runner)
+        {
+            return false;
+        }
+        let still_dead = bot.get_component::<Dead>().is_some()
+            || bot.get_component::<Health>().is_some_and(|h| *h <= 0.0);
+        if !still_dead {
+            sleep(Duration::from_millis(350)).await;
+            return true;
+        }
+    }
+    runner.is_session_valid(bot, session_id)
+        && !runner.is_task_cancelled()
+        && is_currently_in_noel_dungeon(bot, runner)
+}
+
+/// Fast self-defense pulse during Dungeon travel:
+/// - Immediately fires sword skill aimed at mob torso the moment ANY mob enters skill range
+/// - Slashes ALL mobs within attack range at high speed without stopping pathfinding
+fn dungeon_travel_self_defense(
+    bot: &Client,
+    farm: &FarmSettings,
+    last_skill_at: &mut Instant,
+    last_attack_at: &mut Instant,
+    had_recent_mob: &mut bool,
+) {
+    let living = safe_nearest_entities::<(
+        With<AbstractLiving>,
+        Without<EntityPlayer>,
+        Without<ArmorStand>,
+        Without<Dead>,
+    )>(bot);
+
+    let bot_pos = bot.position();
+    let attack_range = farm.attack_range.clamp(3.0, 6.0).max(4.4);
+    let skill_scan_range = farm.skill_range.clamp(4.0, 32.0).max(attack_range + 4.0);
+
+    let mut in_range: Vec<NearbyEntity> = Vec::new();
+    let mut nearest_skill: Option<NearbyEntity> = None;
+
+    for ent in living {
+        if !is_valid_dungeon_entity(&ent, bot.entity, bot_pos, skill_scan_range + 2.0) {
+            continue;
+        }
+        if (ent.pos.y - bot_pos.y).abs() > 5.5 {
+            continue;
+        }
+        if ent.dist <= skill_scan_range
+            && nearest_skill.as_ref().is_none_or(|n| ent.dist < n.dist)
+        {
+            nearest_skill = Some(ent.clone());
+        }
+        if ent.dist <= attack_range {
+            in_range.push(ent);
+        }
+    }
+
+    if let Some(skill_target) = nearest_skill {
+        let fresh_encounter = !*had_recent_mob;
+        *had_recent_mob = true;
+        if farm.auto_skill && is_holding_sword(bot) {
+            let base_cd = farm.skill_cooldown_secs.clamp(0.25, 120.0).min(2.0);
+            let effective_cd = if fresh_encounter {
+                base_cd.min(0.6)
+            } else {
+                base_cd
+            };
+            if last_skill_at.elapsed() >= Duration::from_secs_f64(effective_cd) {
+                let torso = Vec3::new(
+                    skill_target.pos.x,
+                    skill_target.pos.y + 0.95,
+                    skill_target.pos.z,
+                );
+                right_click_held_item_at(bot, Some(torso));
+                *last_skill_at = Instant::now();
+            }
+        }
+    } else {
+        *had_recent_mob = false;
+    }
+
+    if !in_range.is_empty() {
+        let fast_aps = farm.attacks_per_sec.max(12.0).clamp(12.0, 20.0);
+        let min_interval = Duration::from_secs_f64(1.0 / fast_aps);
+        if last_attack_at.elapsed() >= min_interval {
+            for target in in_range {
+                bot.attack(target.entity);
+            }
+            *last_attack_at = Instant::now();
+        }
+    }
+}
+
+/// Precision Dungeon stage navigator (replaces generic 36m lateral-escape pathing!):
+/// - Keeps `view_distance = 10` (160m) so entire 50-80m bridges/stairs stay loaded
+/// - NEVER does 36m sideways escapes or Y-ignoring XZGoal that drop off narrow Dungeon stairs
+/// - Self-defends (instant sword skill + full-AoE slash) against mobs blocking the stairs while moving
+/// - Gracefully handles LuckyVN Checkpoint respawn without abandoning the stage
+#[allow(clippy::too_many_arguments)]
+async fn navigate_dungeon_stage(
+    bot: &Client,
+    manager: &Arc<BotManager>,
+    runner: &Arc<AccountRunner>,
+    session_id: u64,
+    current_stage: u8,
+    dest: Coord,
+    arrival_radius: f64,
+    label: &str,
+    allow_high_drop: bool,
+    is_boss_stage: bool,
+    last_skill_at: &mut Instant,
+    last_attack_at: &mut Instant,
+) -> bool {
+    apply_bot_power_profile(bot, runner, 30, 20, 10);
+    bot.set_anti_knockback(true, 0.0, 0.0);
+    stop_pathfinding_clean(bot).await;
+
+    let target_vec = dest.to_vec3();
+    let target_block = dest.to_block_pos();
+    let acc_meta = manager.get_account(&runner.account_id);
+
+    // Wait briefly (up to 1.2s) for chunks along the bridge toward `dest` to stream in
+    {
+        let init_pos = bot.position();
+        let dist0 = init_pos.distance_to(target_vec);
+        if dist0 > 8.0 {
+            let dx = target_vec.x - init_pos.x;
+            let dz = target_vec.z - init_pos.z;
+            let hlen = (dx * dx + dz * dz).sqrt().max(0.1);
+            let probe_d = hlen.min(36.0);
+            let probe_bp = BlockPos::new(
+                (init_pos.x + (dx / hlen) * probe_d).floor() as i32,
+                dest.y.floor() as i32,
+                (init_pos.z + (dz / hlen) * probe_d).floor() as i32,
+            );
+            let wait_dl = Instant::now() + Duration::from_millis(1200);
+            while Instant::now() < wait_dl {
+                if !runner.is_session_valid(bot, session_id)
+                    || runner.is_task_cancelled()
+                    || !is_currently_in_noel_dungeon(bot, runner)
+                {
+                    return false;
+                }
+                if is_chunk_loaded_at(bot, target_block) || is_chunk_loaded_at(bot, probe_bp) {
+                    break;
+                }
+                sleep(Duration::from_millis(80)).await;
+            }
+        }
+    }
+
+    let make_opts = |min_s: u64, max_s: u64| {
+        let opts = PathfinderOpts::new()
+            .allow_mining(false)
+            .retry_on_no_path(false)
+            .min_timeout(PathfinderTimeout::Time(Duration::from_secs(min_s)))
+            .max_timeout(PathfinderTimeout::Time(Duration::from_secs(max_s)));
+        if allow_high_drop {
+            opts.successors_fn(map6_map8_high_drop_move)
+        } else {
+            opts
+        }
+    };
+
+    let mut recovery_mode: u8 = 0;
+    let mut had_recent_mob = false;
+    let mut last_repath_log = Instant::now() - Duration::from_secs(30);
+
+    loop {
+        if !runner.is_session_valid(bot, session_id)
+            || runner.is_task_cancelled()
+            || !is_currently_in_noel_dungeon(bot, runner)
+        {
+            stop_pathfinding_clean(bot).await;
+            return false;
+        }
+        if !wait_dungeon_checkpoint_respawn(bot, runner, session_id).await {
+            return false;
+        }
+
+        let (hud_stage, hud_completed) = {
+            let rt = runner.inner.lock();
+            (rt.dungeon_stage.unwrap_or(current_stage), rt.dungeon_completed)
+        };
+        if hud_completed || (!is_boss_stage && hud_stage > current_stage) {
+            stop_pathfinding_clean(bot).await;
+            return true;
+        }
+
+        let pos = bot.position();
+        let horiz = ((pos.x - target_vec.x).powi(2) + (pos.z - target_vec.z).powi(2)).sqrt();
+        let dy = (pos.y - target_vec.y).abs();
+        if horiz <= arrival_radius && dy <= 2.4 {
+            stop_pathfinding_clean(bot).await;
+            return true;
+        }
+
+        // Launch clean Baritone path strictly toward `dest` (NEVER 36m sideways off bridges!)
+        match recovery_mode {
+            0 => {
+                bot.start_goto_with_opts(BlockPosGoal(target_block), make_opts(2, 10));
+            }
+            1 => {
+                bot.start_goto_with_opts(BlockPosGoal(target_block), make_opts(3, 14));
+            }
+            2 => {
+                bot.start_goto_with_opts(
+                    RadiusGoal::new(target_vec, arrival_radius.max(2.2) as f32),
+                    make_opts(2, 12),
+                );
+            }
+            _ => {
+                // Gentle short forward nudge along the exact bearing toward `dest` (0°, ±22°, ±40°; 7-10m)
+                const FORWARD_NUDGES: [f64; 5] = [0.0, 22.0, -22.0, 40.0, -40.0];
+                let ang = FORWARD_NUDGES[((recovery_mode - 3) as usize) % FORWARD_NUDGES.len()];
+                let dx = target_vec.x - pos.x;
+                let dz = target_vec.z - pos.z;
+                let len = horiz.max(0.1);
+                let step = horiz.min(9.0).max(4.5);
+                let (sin_a, cos_a) = ang.to_radians().sin_cos();
+                let ux = (dx / len) * cos_a - (dz / len) * sin_a;
+                let uz = (dx / len) * sin_a + (dz / len) * cos_a;
+                let mid_y = pos.y + (target_vec.y - pos.y).clamp(-3.0, 3.0);
+                let mid_vec = Vec3::new(pos.x + ux * step, mid_y, pos.z + uz * step);
+                bot.start_goto_with_opts(RadiusGoal::new(mid_vec, 2.0), make_opts(1, 5));
+            }
+        }
+
+        let mut progress_anchor = pos;
+        let mut last_progress_at = Instant::now();
+        let leg_start = Instant::now();
+        let max_leg_dur = if recovery_mode >= 3 {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(24)
+        };
+        let mut best_leg_dist = pos.distance_to(target_vec);
+
+        while leg_start.elapsed() < max_leg_dur {
+            sleep(Duration::from_millis(55)).await;
+            if !runner.is_session_valid(bot, session_id)
+                || runner.is_task_cancelled()
+                || !is_currently_in_noel_dungeon(bot, runner)
+            {
+                stop_pathfinding_clean(bot).await;
+                return false;
+            }
+
+            let is_dead = bot.get_component::<Dead>().is_some()
+                || bot.get_component::<Health>().is_some_and(|h| *h <= 0.0);
+            if is_dead {
+                break;
+            }
+
+            let (hs, hc) = {
+                let rt = runner.inner.lock();
+                (rt.dungeon_stage.unwrap_or(current_stage), rt.dungeon_completed)
+            };
+            if hc || (!is_boss_stage && hs > current_stage) {
+                stop_pathfinding_clean(bot).await;
+                return true;
+            }
+
+            let cur = bot.position();
+            let cur_h = ((cur.x - target_vec.x).powi(2) + (cur.z - target_vec.z).powi(2)).sqrt();
+            let cur_dy = (cur.y - target_vec.y).abs();
+            if cur_h <= arrival_radius && cur_dy <= 2.4 {
+                stop_pathfinding_clean(bot).await;
+                return true;
+            }
+
+            // Instant sword skill + full-AoE slash while walking up stairs/bridges!
+            let farm = manager.get_settings().farm;
+            dungeon_travel_self_defense(bot, &farm, last_skill_at, last_attack_at, &mut had_recent_mob);
+
+            let cur_d = cur.distance_to(target_vec);
+            if cur_d + 1.0 < best_leg_dist {
+                best_leg_dist = cur_d;
+                recovery_mode = 0;
+            }
+            if cur.distance_to(progress_anchor) >= 0.75 {
+                progress_anchor = cur;
+                last_progress_at = Instant::now();
+            }
+
+            if bot.is_goto_target_reached() && leg_start.elapsed() >= Duration::from_millis(450) {
+                break;
+            }
+            let stall_limit = if recovery_mode == 1 || recovery_mode == 2 {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(6)
+            };
+            if last_progress_at.elapsed() >= stall_limit {
+                break;
+            }
+        }
+
+        stop_pathfinding_clean(bot).await;
+        let after = bot.position();
+        let after_d = after.distance_to(target_vec);
+        if after_d + 1.5 < pos.distance_to(target_vec) {
+            recovery_mode = 0;
+        } else {
+            recovery_mode = (recovery_mode + 1) % 8;
+            if last_repath_log.elapsed() >= Duration::from_secs(12)
+                && let Some(ref acc) = acc_meta
+            {
+                last_repath_log = Instant::now();
+                manager.log_acc(
+                    &acc.id,
+                    &acc.username,
+                    "system",
+                    format!(
+                        "❄ Đang tính lại đường tới {label} (còn {:.1}m • hiện tại {:.1}, {:.0}, {:.1})...",
+                        after_d, after.x, after.y, after.z
+                    ),
+                );
+            }
+        }
+        sleep(Duration::from_millis(120)).await;
+    }
+}
+
+/// Runs ultra-fast full-AoE Kill Aura (hits ALL mobs in attack range!) + instant aimed Sword Skill
+/// + cliff-safe Dungeon Chase at `anchor` until `rt.dungeon_stage > current_stage` or `rt.dungeon_completed`.
 #[allow(clippy::too_many_arguments)]
 async fn run_dungeon_stage_combat(
     bot: &Client,
@@ -16878,15 +17341,19 @@ async fn run_dungeon_stage_combat(
     anchor: Coord,
     is_boss_stage: bool,
     allow_high_drop: bool,
+    last_skill_at: &mut Instant,
+    last_attack_at: &mut Instant,
 ) -> bool {
     let anchor_vec = anchor.to_vec3();
     let mut last_equip_check = Instant::now() - Duration::from_secs(10);
-    let mut last_attack_at = Instant::now() - Duration::from_secs(10);
     let mut last_chase_at = Instant::now() - Duration::from_secs(10);
-    let mut last_skill_at = Instant::now() - Duration::from_secs(120);
     let mut last_mob_seen_at = Instant::now();
+    let mut had_mob_last_tick = false;
     let mut chasing = false;
-    let mut loop_delay = Duration::from_millis(100);
+    let mut loop_delay = Duration::from_millis(50);
+
+    apply_bot_power_profile(bot, runner, 30, 20, 10);
+    bot.set_anti_knockback(true, 0.0, 0.0);
 
     loop {
         sleep(loop_delay).await;
@@ -16897,6 +17364,10 @@ async fn run_dungeon_stage_combat(
 
         if !is_currently_in_noel_dungeon(bot, runner) {
             stop_pathfinding_clean(bot).await;
+            return false;
+        }
+
+        if !wait_dungeon_checkpoint_respawn(bot, runner, session_id).await {
             return false;
         }
 
@@ -16917,7 +17388,7 @@ async fn run_dungeon_stage_combat(
             .get_component::<Inventory>()
             .is_some_and(|inv| inv.id != 0);
         if has_open_gui {
-            loop_delay = Duration::from_millis(300);
+            loop_delay = Duration::from_millis(250);
             continue;
         }
 
@@ -16948,8 +17419,38 @@ async fn run_dungeon_stage_combat(
         }
 
         let chase_range = farm.dungeon_chase_range.clamp(4.0, 45.0);
-        let arena_radius = chase_range.max(18.0) + 10.0;
-        let skill_scan_range = farm.skill_range.clamp(2.0, 32.0).max(farm.attack_range);
+        let arena_radius = chase_range.max(18.0) + 8.0;
+        let bot_pos = bot.position();
+
+        // If bot respawned at Checkpoint or drifted far outside this stage's arena -> walk directly back to `anchor`!
+        let dist_to_anchor = bot_pos.distance_to(anchor_vec);
+        if dist_to_anchor > chase_range + 6.0 {
+            chasing = false;
+            let label = format!("Ải {current_stage} Dungeon Noel");
+            let ok = navigate_dungeon_stage(
+                bot,
+                manager,
+                runner,
+                session_id,
+                current_stage,
+                anchor,
+                2.0,
+                &label,
+                allow_high_drop,
+                is_boss_stage,
+                last_skill_at,
+                last_attack_at,
+            )
+            .await;
+            if !ok {
+                return false;
+            }
+            loop_delay = Duration::from_millis(50);
+            continue;
+        }
+
+        let attack_range = farm.attack_range.clamp(3.0, 6.0).max(4.4);
+        let skill_scan_range = farm.skill_range.clamp(4.0, 32.0).max(attack_range + 4.0);
 
         let living = safe_nearest_entities::<(
             With<AbstractLiving>,
@@ -16972,34 +17473,48 @@ async fn run_dungeon_stage_combat(
             {
                 nearest_skill = Some(ent.clone());
             }
-            if ent.dist <= farm.attack_range {
+            if ent.dist <= attack_range {
                 in_range.push(ent);
-            } else if farm.dungeon_auto_chase && ent.dist <= chase_range {
+            } else if farm.dungeon_auto_chase
+                && ent.dist <= chase_range
+                && (ent.pos.y - bot_pos.y).abs() <= 5.5
+            {
                 out_of_range.push(ent);
             }
         }
 
+        // Instant zero-lag aimed Sword Skill ("gặp quái là xài skill")!
         if farm.auto_skill
             && let Some(skill_target) = nearest_skill
         {
-            let cd = Duration::from_secs_f64(farm.skill_cooldown_secs.clamp(1.0, 120.0));
-            if last_skill_at.elapsed() >= cd && is_holding_sword(bot) {
-                if farm.look_at_target {
-                    bot.look_at(skill_target.pos);
-                }
-                right_click_held_item(bot);
-                last_skill_at = Instant::now();
+            let fresh_pack = !had_mob_last_tick || last_mob_seen_at.elapsed() >= Duration::from_millis(1200);
+            let base_cd = farm.skill_cooldown_secs.clamp(0.25, 120.0).min(2.0);
+            let effective_cd = if fresh_pack {
+                base_cd.min(0.6)
+            } else {
+                base_cd
+            };
+            if last_skill_at.elapsed() >= Duration::from_secs_f64(effective_cd)
+                && is_holding_sword(bot)
+            {
+                let torso = Vec3::new(
+                    skill_target.pos.x,
+                    skill_target.pos.y + 0.95,
+                    skill_target.pos.z,
+                );
+                right_click_held_item_at(bot, Some(torso));
+                *last_skill_at = Instant::now();
             }
         }
 
         if !in_range.is_empty() {
-            apply_bot_power_profile(bot, runner, 25, 20, 4);
             if chasing {
                 safe_force_stop_pathfinding(bot);
                 bot.walk(WalkDirection::None);
                 disable_sprint(bot);
                 chasing = false;
             }
+            had_mob_last_tick = true;
             last_mob_seen_at = Instant::now();
 
             if farm.priority == "lowest_hp" {
@@ -17012,24 +17527,22 @@ async fn run_dungeon_stage_combat(
                 in_range.sort_by(|a, b| a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal));
             }
 
-            let min_interval = Duration::from_secs_f64(1.0 / farm.attacks_per_sec.clamp(0.5, 20.0));
-            let cooldown_ok =
-                !farm.use_attack_cooldown || bot.attack_cooldown_remaining_ticks() == 0;
-            if last_attack_at.elapsed() >= min_interval && cooldown_ok {
-                let count = farm.max_targets_per_tick.clamp(1, 5).max(3);
-                for target in in_range.into_iter().take(count) {
+            // Ultra-fast PvE Kill Aura: slash EVERY SINGLE mob in attack range (no 3-mob cap, no slow vanilla cooldown)!
+            let dungeon_aps = farm.attacks_per_sec.max(12.0).clamp(12.0, 20.0);
+            let min_interval = Duration::from_secs_f64(1.0 / dungeon_aps);
+            if last_attack_at.elapsed() >= min_interval {
+                for target in in_range {
                     if farm.look_at_target {
-                        bot.look_at(target.pos);
+                        bot.look_at(Vec3::new(target.pos.x, target.pos.y + 0.9, target.pos.z));
                     }
                     bot.attack(target.entity);
                 }
-                last_attack_at = Instant::now();
+                *last_attack_at = Instant::now();
             }
-            let pace_ms =
-                ((1000.0 / farm.attacks_per_sec.clamp(0.5, 20.0)) * 0.5).clamp(45.0, 120.0) as u64;
+            let pace_ms = ((1000.0 / dungeon_aps) * 0.55).clamp(40.0, 65.0) as u64;
             loop_delay = Duration::from_millis(pace_ms);
         } else if !out_of_range.is_empty() {
-            apply_bot_power_profile(bot, runner, 25, 20, 4);
+            had_mob_last_tick = true;
             last_mob_seen_at = Instant::now();
             out_of_range.sort_by(|a, b| {
                 a.dist
@@ -17037,10 +17550,10 @@ async fn run_dungeon_stage_combat(
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
             let target = &out_of_range[0];
-            if last_chase_at.elapsed() >= Duration::from_millis(650) || !chasing {
+            if last_chase_at.elapsed() >= Duration::from_millis(450) || !chasing {
                 last_chase_at = Instant::now();
                 chasing = true;
-                let stop_radius = (farm.attack_range - 0.65).max(1.5) as f32;
+                let stop_radius = (attack_range - 0.85).max(1.5) as f32;
                 bot.start_goto_with_opts(
                     RadiusGoal::new(target.pos, stop_radius),
                     PathfinderOpts::new()
@@ -17048,31 +17561,36 @@ async fn run_dungeon_stage_combat(
                         .retry_on_no_path(false),
                 );
             }
-            loop_delay = Duration::from_millis(120);
+            loop_delay = Duration::from_millis(75);
         } else {
+            had_mob_last_tick = false;
             if chasing {
                 stop_pathfinding_clean(bot).await;
                 chasing = false;
             }
             let cur = bot.position();
-            if cur.distance_to(anchor_vec) > 2.2
-                && last_mob_seen_at.elapsed() >= Duration::from_millis(750)
+            if cur.distance_to(anchor_vec) > 2.4
+                && last_mob_seen_at.elapsed() >= Duration::from_millis(700)
             {
                 let label = format!("điểm gốc Ải {current_stage} Dungeon Noel");
-                let _ = navigate_to_coord_opts(
+                let _ = navigate_dungeon_stage(
                     bot,
                     manager,
                     runner,
                     session_id,
+                    current_stage,
                     anchor,
-                    1.3,
+                    1.6,
                     &label,
                     allow_high_drop,
+                    is_boss_stage,
+                    last_skill_at,
+                    last_attack_at,
                 )
                 .await;
-                loop_delay = Duration::from_millis(160);
+                loop_delay = Duration::from_millis(80);
             } else {
-                loop_delay = Duration::from_millis(220);
+                loop_delay = Duration::from_millis(120);
             }
         }
     }
@@ -17703,6 +18221,25 @@ async fn run_noel_dungeon_flow(
         ),
     );
 
+    // Keep view_distance = 10 (160m) & anti-knockback active across the ENTIRE Dungeon run
+    // AND equip strongest sword immediately before Stage 1!
+    apply_bot_power_profile(&bot, &runner, 30, 20, 10);
+    bot.set_anti_knockback(true, 0.0, 0.0);
+    if manager.get_settings().farm.auto_equip_weapon
+        && let Some(wname) = equip_strongest_weapon(&bot).await
+    {
+        runner.inner.lock().farm_weapon = Some(wname.clone());
+        manager.log_acc(
+            &acc_id,
+            &username,
+            "system",
+            format!("❄ Dungeon: đã trang bị sẵn vũ khí mạnh nhất [{wname}]."),
+        );
+    }
+
+    let mut dungeon_last_skill_at = Instant::now() - Duration::from_secs(300);
+    let mut dungeon_last_attack_at = Instant::now() - Duration::from_secs(300);
+
     // STEP 2: Strict sequential Stages 1 -> 2 -> ... -> 9 (Stage 5 & 6 share the exact same anchor!)
     let mut stage: u8 = if just_entered_dungeon {
         1
@@ -17752,7 +18289,7 @@ async fn run_noel_dungeon_flow(
                 &username,
                 "system",
                 format!(
-                    "❄ Di chuyển tới Ải {stage}/10 ({:.2}, {:.0}, {:.2}){}...",
+                    "❄ Di chuyển thẳng tới Ải {stage}/10 ({:.2}, {:.0}, {:.2}){}...",
                     anchor.x,
                     anchor.y,
                     anchor.z,
@@ -17764,28 +18301,23 @@ async fn run_noel_dungeon_flow(
                 ),
             );
             let label = format!("Ải {stage} Dungeon Noel");
-            for nav_try in 1..=2 {
-                if !runner.is_session_valid(&bot, session_id)
-                    || runner.is_task_cancelled()
-                    || !is_currently_in_noel_dungeon(&bot, &runner)
-                {
-                    break;
-                }
-                let reached = navigate_to_coord_opts(
-                    &bot,
-                    &manager,
-                    &runner,
-                    session_id,
-                    anchor,
-                    1.4,
-                    &label,
-                    allow_high_drop,
-                )
-                .await;
-                if reached || bot.position().distance_to(anchor.to_vec3()) <= 4.5 || nav_try == 2 {
-                    break;
-                }
-                sleep(Duration::from_millis(350)).await;
+            let reached = navigate_dungeon_stage(
+                &bot,
+                &manager,
+                &runner,
+                session_id,
+                stage,
+                anchor,
+                2.0,
+                &label,
+                allow_high_drop,
+                false,
+                &mut dungeon_last_skill_at,
+                &mut dungeon_last_attack_at,
+            )
+            .await;
+            if !reached {
+                break;
             }
         }
         last_stage_anchor = Some(anchor);
@@ -17808,6 +18340,8 @@ async fn run_noel_dungeon_flow(
             anchor,
             false,
             allow_high_drop,
+            &mut dungeon_last_skill_at,
+            &mut dungeon_last_attack_at,
         )
         .await;
         if !advanced {
@@ -17874,6 +18408,9 @@ async fn run_noel_dungeon_flow(
                     || !is_currently_in_noel_dungeon(&bot, &runner)
                     || runner.inner.lock().dungeon_completed
                 {
+                    break;
+                }
+                if !wait_dungeon_checkpoint_respawn(&bot, &runner, session_id).await {
                     break;
                 }
                 if bot.position().distance_to(boss_vec) <= 18.0 {
@@ -17947,10 +18484,6 @@ async fn run_noel_dungeon_flow(
                     jump_idx = best_j;
                 }
             }
-
-            if runner.is_session_valid(&bot, session_id) {
-                bot.set_anti_knockback(manager.get_settings().anti_knockback_enabled, 0.0, 0.0);
-            }
         }
 
         if runner.is_session_valid(&bot, session_id)
@@ -17967,14 +18500,19 @@ async fn run_noel_dungeon_flow(
                     boss_coord.x, boss_coord.y, boss_coord.z
                 ),
             );
-            let _ = navigate_to_coord(
+            let _ = navigate_dungeon_stage(
                 &bot,
                 &manager,
                 &runner,
                 session_id,
+                10,
                 boss_coord,
-                1.5,
+                2.0,
                 "Boss Ải 10 Dungeon Noel",
+                false,
+                true,
+                &mut dungeon_last_skill_at,
+                &mut dungeon_last_attack_at,
             )
             .await;
 
@@ -17999,6 +18537,8 @@ async fn run_noel_dungeon_flow(
                     boss_coord,
                     true,
                     false,
+                    &mut dungeon_last_skill_at,
+                    &mut dungeon_last_attack_at,
                 )
                 .await;
             }
