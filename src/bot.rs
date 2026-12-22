@@ -6413,6 +6413,268 @@ fn high_drop_is_reached(ctx: azalea::pathfinder::moves::IsReachedCtx) -> bool {
     on_ground && horiz <= 1.8 && (pos.y - target.y as f64).abs() <= 1.2
 }
 
+fn is_dungeon_feet_passable(
+    world: &azalea::pathfinder::world::CachedWorld,
+    rel: azalea::pathfinder::rel_block_pos::RelBlockPos,
+) -> bool {
+    use azalea::physics::collision::BlockWithShape;
+    if world.is_block_passable(rel) {
+        return true;
+    }
+    let st = world.get_block_state(rel);
+    BlockKind::from(st) == BlockKind::Snow && !st.is_collision_shape_full()
+}
+
+fn is_dungeon_floor_standable(
+    world: &azalea::pathfinder::world::CachedWorld,
+    rel: azalea::pathfinder::rel_block_pos::RelBlockPos,
+) -> bool {
+    use azalea::physics::collision::BlockWithShape;
+    if world.is_block_standable(rel) || world.is_block_carpet(rel) {
+        return true;
+    }
+    let st = world.get_block_state(rel);
+    BlockKind::from(st) == BlockKind::Snow || st.is_collision_shape_full()
+}
+
+fn is_dungeon_node_standable(
+    world: &azalea::pathfinder::world::CachedWorld,
+    node: azalea::pathfinder::rel_block_pos::RelBlockPos,
+) -> bool {
+    if !is_dungeon_floor_standable(world, node.down(1)) {
+        return false;
+    }
+    if !is_dungeon_feet_passable(world, node) {
+        return false;
+    }
+    if !world.is_block_passable(node.up(1)) {
+        return false;
+    }
+    // Non-empty snow layers (layers 2..=7) raise feet slightly -> verify extra headroom
+    if !world.is_block_passable(node) && !world.is_block_passable(node.up(2)) {
+        return false;
+    }
+    true
+}
+
+fn execute_dungeon_walk_move(mut ctx: azalea::pathfinder::moves::ExecuteCtx) {
+    let center = ctx.target.center();
+    ctx.look_at(center);
+    ctx.jump_if_in_water();
+    ctx.sprint(SprintDirection::Forward);
+    if ctx.physics.horizontal_collision && ctx.physics.on_ground() {
+        ctx.jump();
+    }
+}
+
+fn execute_dungeon_ascend_move(mut ctx: azalea::pathfinder::moves::ExecuteCtx) {
+    let center = ctx.target.center();
+    ctx.look_at(center);
+    ctx.walk(WalkDirection::Forward);
+    ctx.jump_if_in_water();
+    let horiz =
+        ((ctx.position.x - center.x).powi(2) + (ctx.position.z - center.z).powi(2)).sqrt();
+    if ctx.physics.on_ground() && (horiz <= 1.45 || ctx.physics.horizontal_collision) {
+        ctx.jump();
+    }
+}
+
+fn dungeon_move_is_reached(ctx: azalea::pathfinder::moves::IsReachedCtx) -> bool {
+    if azalea::pathfinder::moves::default_is_reached(ctx) {
+        return true;
+    }
+    let tc = ctx.target.center();
+    let horiz = ((ctx.position.x - tc.x).powi(2) + (ctx.position.z - tc.z).powi(2)).sqrt();
+    horiz <= 0.55
+        && ctx.position.y >= ctx.target.y as f64 - 0.55
+        && ctx.position.y <= ctx.target.y as f64 + 0.70
+        && ctx.physics.on_ground()
+}
+
+/// Dungeon Noel successor function:
+/// Preserves 100% of native Azalea `default_move` AND adds seamless traversal across
+/// multi-layer snow (`BlockKind::Snow` layers 2..=7), wood logs (`birch_log`, etc.), slabs,
+/// stairs, and carpets (including ascending +1 from snow/slabs/carpets onto wood blocks!).
+fn dungeon_noel_move(
+    ctx: &mut azalea::pathfinder::moves::PathfinderCtx,
+    pos: azalea::pathfinder::rel_block_pos::RelBlockPos,
+) {
+    azalea::pathfinder::moves::default_move(ctx, pos);
+
+    const CARDINALS: [(i16, i16); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)];
+    const DIAGONALS: [(i16, i16); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
+    let below_is_solid = ctx.world.is_block_solid(pos.down(1));
+    let can_headroom_jump = ctx.world.is_block_passable(pos.up(2));
+
+    for (dx, dz) in CARDINALS {
+        // 1. Same-level walk onto snow layers (2..=7) / non-standard walkable tiles
+        let flat = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx, 0, dz);
+        if !ctx.world.is_standable(flat) && is_dungeon_node_standable(ctx.world, flat) {
+            ctx.edges.push(azalea::pathfinder::astar::Edge {
+                movement: azalea::pathfinder::astar::Movement {
+                    target: flat,
+                    data: azalea::pathfinder::moves::MoveData {
+                        execute: &execute_dungeon_walk_move,
+                        is_reached: &dungeon_move_is_reached,
+                    },
+                },
+                cost: azalea::pathfinder::costs::SPRINT_ONE_BLOCK_COST + 0.15,
+            });
+        }
+
+        // 2. Ascend +1 onto wood logs / snow / slabs / stairs from ANY standable floor (including snow & slabs!)
+        if can_headroom_jump {
+            let up1 = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx, 1, dz);
+            if (!below_is_solid || !ctx.world.is_standable(up1))
+                && is_dungeon_node_standable(ctx.world, up1)
+            {
+                let cost = azalea::pathfinder::costs::SPRINT_ONE_BLOCK_COST
+                    + azalea::pathfinder::costs::JUMP_PENALTY
+                    + *azalea::pathfinder::costs::JUMP_ONE_BLOCK_COST
+                    + 0.25;
+                ctx.edges.push(azalea::pathfinder::astar::Edge {
+                    movement: azalea::pathfinder::astar::Movement {
+                        target: up1,
+                        data: azalea::pathfinder::moves::MoveData {
+                            execute: &execute_dungeon_ascend_move,
+                            is_reached: &dungeon_move_is_reached,
+                        },
+                    },
+                    cost,
+                });
+            }
+        }
+
+        // 3. Descend 1..=3 blocks onto snow layers (2..=7) / logs / slabs
+        if is_dungeon_feet_passable(ctx.world, flat) && ctx.world.is_block_passable(flat.up(1)) {
+            for drop_d in 1i32..=3 {
+                let land = flat.down(drop_d);
+                if !ctx.world.is_standable(land) && is_dungeon_node_standable(ctx.world, land) {
+                    let fall_cost = azalea::pathfinder::costs::FALL_N_BLOCKS_COST
+                        .get(drop_d as usize)
+                        .copied()
+                        .unwrap_or(4.0);
+                    let cost = azalea::pathfinder::costs::WALK_OFF_BLOCK_COST
+                        + fall_cost.max(azalea::pathfinder::costs::CENTER_AFTER_FALL_COST)
+                        + 0.2;
+                    ctx.edges.push(azalea::pathfinder::astar::Edge {
+                        movement: azalea::pathfinder::astar::Movement {
+                            target: land,
+                            data: azalea::pathfinder::moves::MoveData {
+                                execute: &execute_dungeon_walk_move,
+                                is_reached: &dungeon_move_is_reached,
+                            },
+                        },
+                        cost,
+                    });
+                    break;
+                }
+                if !is_dungeon_feet_passable(ctx.world, land) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. Diagonal walk across snow layers / wood frames (ensuring both side corners are passable)
+    for (dx, dz) in DIAGONALS {
+        let diag = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx, 0, dz);
+        if ctx.world.is_standable(diag) || !is_dungeon_node_standable(ctx.world, diag) {
+            continue;
+        }
+        let side_x = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx, 0, 0);
+        let side_z = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(0, 0, dz);
+        let corners_ok = is_dungeon_feet_passable(ctx.world, side_x)
+            && ctx.world.is_block_passable(side_x.up(1))
+            && is_dungeon_feet_passable(ctx.world, side_z)
+            && ctx.world.is_block_passable(side_z.up(1));
+        if corners_ok {
+            ctx.edges.push(azalea::pathfinder::astar::Edge {
+                movement: azalea::pathfinder::astar::Movement {
+                    target: diag,
+                    data: azalea::pathfinder::moves::MoveData {
+                        execute: &execute_dungeon_walk_move,
+                        is_reached: &dungeon_move_is_reached,
+                    },
+                },
+                cost: azalea::pathfinder::costs::SPRINT_ONE_BLOCK_COST * std::f32::consts::SQRT_2
+                    + 0.2,
+            });
+        }
+    }
+}
+
+/// Dungeon Noel Stage 9 successor function: snow/wood traversal + high-drop cliff descent (4..=120 blocks).
+fn dungeon_noel_high_drop_move(
+    ctx: &mut azalea::pathfinder::moves::PathfinderCtx,
+    pos: azalea::pathfinder::rel_block_pos::RelBlockPos,
+) {
+    dungeon_noel_move(ctx, pos);
+
+    const DIRS: [(i16, i16); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)];
+    for (dx, dz) in DIRS {
+        let step1 = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx, 0, dz);
+        if !is_dungeon_feet_passable(ctx.world, step1) || !ctx.world.is_block_passable(step1.up(1))
+        {
+            continue;
+        }
+        let fall1 = ctx.world.fall_distance(step1);
+        if (4..=120).contains(&fall1) {
+            let landing = step1.down(fall1 as i32);
+            if ctx.world.is_standable(landing) || is_dungeon_node_standable(ctx.world, landing) {
+                let fall_cost = azalea::pathfinder::costs::FALL_N_BLOCKS_COST
+                    .get(fall1 as usize)
+                    .copied()
+                    .unwrap_or(f32::INFINITY);
+                if fall_cost.is_finite() {
+                    let cost = azalea::pathfinder::costs::WALK_OFF_BLOCK_COST
+                        + fall_cost.max(azalea::pathfinder::costs::CENTER_AFTER_FALL_COST);
+                    ctx.edges.push(azalea::pathfinder::astar::Edge {
+                        movement: azalea::pathfinder::astar::Movement {
+                            target: landing,
+                            data: azalea::pathfinder::moves::MoveData {
+                                execute: &execute_high_drop_move,
+                                is_reached: &high_drop_is_reached,
+                            },
+                        },
+                        cost,
+                    });
+                }
+            }
+        }
+        let step2 = pos + azalea::pathfinder::rel_block_pos::RelBlockPos::new(dx * 2, 0, dz * 2);
+        if is_dungeon_feet_passable(ctx.world, step2) && ctx.world.is_block_passable(step2.up(1)) {
+            let fall2 = ctx.world.fall_distance(step2);
+            if (4..=120).contains(&fall2) && fall1 >= fall2 {
+                let landing2 = step2.down(fall2 as i32);
+                if ctx.world.is_standable(landing2)
+                    || is_dungeon_node_standable(ctx.world, landing2)
+                {
+                    let fall_cost = azalea::pathfinder::costs::FALL_N_BLOCKS_COST
+                        .get(fall2 as usize)
+                        .copied()
+                        .unwrap_or(f32::INFINITY);
+                    if fall_cost.is_finite() {
+                        let cost = azalea::pathfinder::costs::WALK_OFF_BLOCK_COST
+                            + azalea::pathfinder::costs::WALK_ONE_BLOCK_COST
+                            + fall_cost.max(azalea::pathfinder::costs::CENTER_AFTER_FALL_COST);
+                        ctx.edges.push(azalea::pathfinder::astar::Edge {
+                            movement: azalea::pathfinder::astar::Movement {
+                                target: landing2,
+                                data: azalea::pathfinder::moves::MoveData {
+                                    execute: &execute_high_drop_move,
+                                    is_reached: &high_drop_is_reached,
+                                },
+                            },
+                            cost,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Exclusive Map 6 & Map 8 mine successor function:
 /// Preserves 100% of native Azalea `default_move` AND additionally permits stepping/jumping
 /// down tall cliffs/drops (`4..=120` blocks) onto safe solid ground (never void or unstandable).
@@ -14915,6 +15177,23 @@ fn is_dry_standable_at(guard: &azalea::world::Instance, bp: BlockPos) -> bool {
             .is_some_and(is_dry_passable_state)
 }
 
+/// Vanilla Minecraft 1.21 `LocalPlayer.goDownInWater()`:
+/// Azalea sends `ServerboundPlayerInput { shift: true }` when `bot.set_crouching(true)`
+/// is active, but does not apply the client-side `-0.03999999910593033` Y-velocity impulse
+/// per game tick in water. Running this on every `Event::Tick` while crouching in water
+/// restores exact vanilla Shift-diving speed (~3.6 blocks/s instead of ~0.5 blocks/s).
+fn apply_vanilla_water_shift_dive_tick(bot: &Client) {
+    if !bot.crouching() {
+        return;
+    }
+    let mut ecs = bot.ecs.lock();
+    if let Some(mut physics) = ecs.get_mut::<azalea::entity::Physics>(bot.entity)
+        && physics.is_in_water()
+    {
+        physics.velocity.y = (physics.velocity.y - 0.039_999_999_105_930_33).max(-0.20);
+    }
+}
+
 fn is_bot_in_water(bot: &Client) -> bool {
     if bot
         .get_component::<azalea::entity::Physics>()
@@ -17121,7 +17400,19 @@ async fn navigate_dungeon_stage(
     stop_pathfinding_clean(bot).await;
 
     let target_vec = dest.to_vec3();
-    let target_block = dest.to_block_pos();
+    let raw_target_block = dest.to_block_pos();
+    let target_block = {
+        use azalea::physics::collision::BlockWithShape;
+        let w = bot.world();
+        let g = w.read();
+        if g.get_block_state(raw_target_block)
+            .is_some_and(|st| st.is_collision_shape_full())
+        {
+            raw_target_block.up(1)
+        } else {
+            raw_target_block
+        }
+    };
     let acc_meta = manager.get_account(&runner.account_id);
 
     // Wait briefly (up to 1.2s) for chunks along the bridge toward `dest` to stream in
@@ -17161,9 +17452,9 @@ async fn navigate_dungeon_stage(
             .min_timeout(PathfinderTimeout::Time(Duration::from_secs(min_s)))
             .max_timeout(PathfinderTimeout::Time(Duration::from_secs(max_s)));
         if allow_high_drop {
-            opts.successors_fn(map6_map8_high_drop_move)
+            opts.successors_fn(dungeon_noel_high_drop_move)
         } else {
-            opts
+            opts.successors_fn(dungeon_noel_move)
         }
     };
 
@@ -17558,7 +17849,8 @@ async fn run_dungeon_stage_combat(
                     RadiusGoal::new(target.pos, stop_radius),
                     PathfinderOpts::new()
                         .allow_mining(false)
-                        .retry_on_no_path(false),
+                        .retry_on_no_path(false)
+                        .successors_fn(dungeon_noel_move),
                 );
             }
             loop_delay = Duration::from_millis(75);
@@ -25185,6 +25477,10 @@ async fn handle_event(bot: Client, event: Event, state: AzaleaState) -> eyre::Re
                 "warn",
                 format!("Reconnect sau {delay}s — tự động đăng nhập và vào lại cụm..."),
             );
+        }
+
+        Event::Tick => {
+            apply_vanilla_water_shift_dive_tick(&bot);
         }
 
         _ => {}
