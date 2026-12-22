@@ -4825,15 +4825,13 @@
           <span id="farm-boss-lock-badge" style="display:none; font-size:11px; color:var(--crimson); font-weight:700;">🔒 Chỉ dành cho Key Premium</span>
         </div>
         <div class="toggle-box" id="farm-boss-box" style="display:flex; flex-direction:column; gap:10px; padding:12px;">
-          <div class="field" style="margin:0;">
-            <label for="farm-boss-map">Chọn bản đồ Farm Boss</label>
-            <select id="farm-boss-map" class="select">
-              <option value="map6">Map 6 – Ocean</option>
-              <option value="map7">Map 7 – Acid</option>
-              <option value="map8">Map 8 – Steampunk</option>
-              <option value="map9">Map 9 – Sakura Forest</option>
-              <option value="map10">Map 10 – Wild West</option>
-            </select>
+          <div class="field" style="margin:0; gap:6px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+              <label style="margin:0;">Chọn bản đồ Farm Boss</label>
+              <button type="button" class="btn btn-xs" id="btn-boss-maps-all">Chọn tất cả map</button>
+            </div>
+            <div class="farm-acc-list" id="farm-boss-map-list" style="max-height:none; grid-template-columns:repeat(auto-fill, minmax(155px, 1fr));"></div>
+            <div style="font-size:11.5px; color:var(--gold-light);" id="farm-boss-route-hint">Chế độ 1 Boss • Map 6 – Ocean</div>
           </div>
           <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
             <span style="font-size:11.5px; color:var(--cream-muted);" id="farm-boss-acc-hint">Áp dụng cho tài khoản đang online</span>
@@ -5958,7 +5956,7 @@
         st.pinned ? 1 : 0, st.map_id, st.notes || "", st.proxy || "",
         st.login_started ? 1 : 0, st.warp_selected ? 1 : 0, st.waiting_for_warp_menu ? 1 : 0,
         st.autoclick_active ? 1 : 0, st.anti_afk_running ? 1 : 0,
-        st.auto_prestige ? 1 : 0, st.farm_mode ? 1 : 0, st.killaura_active ? 1 : 0, st.farm_weapon || "", st.boss_farm_map || "",
+        st.auto_prestige ? 1 : 0, st.farm_mode ? 1 : 0, st.killaura_active ? 1 : 0, st.farm_weapon || "", st.boss_farm_map || "", (st.boss_farm_maps || []).join(","),
         st.dungeon_map || "", st.dungeon_stage || 0, st.dungeon_stage_text || "",
         st.nuker_mode ? 1 : 0, st.nuker_active ? 1 : 0, st.nuker_mined_count || 0,
         isFeatureAllowed("nuker") ? 1 : 0,
@@ -6139,7 +6137,13 @@
             ${st.nuker_active || st.nuker_mode ? `<span class="chip ${st.nuker_active ? "on" : "warn"}">💥 NUKER${st.nuker_mined_count ? ": " + st.nuker_mined_count : ""}</span>` : ""}
             ${st.mine_tool ? `<span class="chip on" title="Auto Tool đang dùng">⛏ ${esc(st.mine_tool)}</span>` : ""}
             ${st.killaura_active || st.farm_mode ? `<span class="chip ${st.killaura_active ? "on" : "warn"}">⚔ KILL AURA${st.farm_weapon ? ": " + esc(st.farm_weapon) : ""}</span>` : ""}
-            ${st.boss_farm_map ? `<span class="chip on">👹 BOSS ${esc(st.boss_farm_map.toUpperCase())}</span>` : ""}
+            ${st.boss_farm_map ? (() => {
+              const q = Array.isArray(st.boss_farm_maps) ? st.boss_farm_maps : [];
+              const idx = q.indexOf(st.boss_farm_map);
+              const prog = idx >= 0 && q.length > 1 ? ` • ${idx + 1}/${q.length}` : "";
+              const tip = q.length > 1 ? `Xoay vòng Boss: ${q.map((m) => m.toUpperCase()).join(" → ")}` : `Đang Farm Boss ${st.boss_farm_map.toUpperCase()}`;
+              return `<span class="chip on" title="${esc(tip)}">👹 BOSS ${esc(st.boss_farm_map.toUpperCase())}${prog}</span>`;
+            })() : ""}
             ${st.proxy ? `<span class="chip proxy">SOCKS5</span>` : ""}
           </div>
 
@@ -9746,6 +9750,72 @@
     }
 
     let bossSelectedAccIds = new Set();
+    const BOSS_MAP_OPTIONS = [
+      { id: "map6", short: "Map 6", label: "Map 6 – Ocean" },
+      { id: "map7", short: "Map 7", label: "Map 7 – Acid" },
+      { id: "map8", short: "Map 8", label: "Map 8 – Steampunk" },
+      { id: "map9", short: "Map 9", label: "Map 9 – Sakura Forest" },
+      { id: "map10", short: "Map 10", label: "Map 10 – Wild West" },
+    ];
+    let bossSelectedMapIds = (() => {
+      try {
+        const raw = JSON.parse(localStorage.getItem("lm_boss_maps") || "[]");
+        if (Array.isArray(raw)) {
+          const valid = raw.filter((id) => BOSS_MAP_OPTIONS.some((m) => m.id === id));
+          if (valid.length > 0) return [...new Set(valid)];
+        }
+      } catch (_) {}
+      return ["map6"];
+    })();
+
+    function saveBossSelectedMaps() {
+      try {
+        localStorage.setItem("lm_boss_maps", JSON.stringify(bossSelectedMapIds));
+      } catch (_) {}
+    }
+
+    function renderFarmBossMapsList() {
+      const box = $("farm-boss-map-list");
+      const hint = $("farm-boss-route-hint");
+      const allBtn = $("btn-boss-maps-all");
+      const allowBossFarm = isFeatureAllowed("boss_farm");
+      if (box) {
+        box.innerHTML = BOSS_MAP_OPTIONS.map((m) => {
+          const idx = bossSelectedMapIds.indexOf(m.id);
+          const picked = idx >= 0;
+          return `
+            <div class="farm-acc-row ${picked ? "active" : ""}" data-boss-map-pick="${esc(m.id)}" style="cursor:${allowBossFarm ? "pointer" : "not-allowed"}; opacity:${allowBossFarm ? "1" : "0.6"};">
+              <div style="min-width:0; display:flex; align-items:center; gap:6px;">
+                ${picked ? `<span style="font-size:10px; font-weight:800; padding:1px 5px; border-radius:999px; background:rgba(217,164,65,0.22); color:var(--gold-light); border:1px solid rgba(217,164,65,0.45); flex-shrink:0;">#${idx + 1}</span>` : ""}
+                <div style="font-size:12px; color:var(--cream); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(m.label)}</div>
+              </div>
+              <input type="checkbox" ${picked ? "checked" : ""} ${allowBossFarm ? "" : "disabled"} style="pointer-events:none; accent-color:var(--crimson);" />
+            </div>
+          `;
+        }).join("");
+      }
+      if (allBtn) {
+        allBtn.disabled = !allowBossFarm;
+        allBtn.textContent = bossSelectedMapIds.length === BOSS_MAP_OPTIONS.length ? "Bỏ chọn bớt" : "Chọn tất cả map";
+      }
+      if (hint) {
+        if (bossSelectedMapIds.length === 0) {
+          hint.textContent = "Hãy chọn ít nhất 1 bản đồ Boss để bắt đầu";
+          hint.style.color = "var(--crimson)";
+        } else if (bossSelectedMapIds.length === 1) {
+          const one = BOSS_MAP_OPTIONS.find((m) => m.id === bossSelectedMapIds[0]);
+          hint.textContent = `Chế độ 1 Boss • ${one ? one.label : bossSelectedMapIds[0].toUpperCase()} • tự chờ hồi và đánh liên tục`;
+          hint.style.color = "var(--cream-muted)";
+        } else {
+          const seq = bossSelectedMapIds.map((id) => {
+            const m = BOSS_MAP_OPTIONS.find((x) => x.id === id);
+            return m ? m.short : id.toUpperCase();
+          }).join(" → ");
+          hint.textContent = `Xoay vòng ${bossSelectedMapIds.length} Boss • ${seq} → lặp lại liên tục`;
+          hint.style.color = "var(--gold-light)";
+        }
+      }
+    }
 
     function renderFarmBossAccountsList() {
       const box = $("farm-boss-acc-list");
@@ -9773,7 +9843,13 @@
       }
       box.innerHTML = list.map((st) => {
         const picked = bossSelectedAccIds.has(st.id);
-        const bossTag = st.boss_farm_map ? ` • 👹 ${st.boss_farm_map.toUpperCase()}` : "";
+        const q = Array.isArray(st.boss_farm_maps) ? st.boss_farm_maps : [];
+        const qIdx = st.boss_farm_map ? q.indexOf(st.boss_farm_map) : -1;
+        const bossTag = st.boss_farm_map
+          ? (qIdx >= 0 && q.length > 1
+            ? ` • 👹 ${st.boss_farm_map.toUpperCase()} ${qIdx + 1}/${q.length}`
+            : ` • 👹 ${st.boss_farm_map.toUpperCase()}`)
+          : "";
         return `
           <div class="farm-acc-row ${picked || st.boss_farm_map ? "active" : ""}" data-boss-acc-pick="${esc(st.id)}" style="cursor:pointer;">
             <div style="min-width:0;">
@@ -9834,6 +9910,7 @@
       $("farm-skill-range").value = f.skill_range ?? 12;
       applyLicenseTierUI(currentAuth);
       syncFarmModalFields();
+      renderFarmBossMapsList();
       renderFarmAccountsList();
       openModal("modal-farm");
     }
@@ -10190,6 +10267,18 @@
           await apiPost("/api/accounts/prestige", { ids: [id], enabled });
           toast(enabled ? "Đã BẬT Auto Prestige — tự động kiểm tra & Prestige khi đủ cấp!" : "Đã TẮT Auto Prestige.", enabled ? "ok" : "info");
         } catch (err) { toast(err.message, "err"); }
+        return;
+      }
+
+      const bossMapPick = e.target.closest("[data-boss-map-pick]");
+      if (bossMapPick) {
+        if (!isFeatureAllowed("boss_farm")) return;
+        const mapId = bossMapPick.getAttribute("data-boss-map-pick");
+        const idx = bossSelectedMapIds.indexOf(mapId);
+        if (idx >= 0) bossSelectedMapIds.splice(idx, 1);
+        else bossSelectedMapIds.push(mapId);
+        saveBossSelectedMaps();
+        renderFarmBossMapsList();
         return;
       }
 
@@ -11287,6 +11376,18 @@
         toast(`Đã TẮT Farm Mob cho ${res.count} tài khoản.`, "info");
       } catch (err) { toast(err.message, "err"); }
     });
+    if ($("btn-boss-maps-all")) {
+      $("btn-boss-maps-all").addEventListener("click", () => {
+        if (!isFeatureAllowed("boss_farm")) return;
+        if (bossSelectedMapIds.length === BOSS_MAP_OPTIONS.length) {
+          bossSelectedMapIds = ["map6"];
+        } else {
+          bossSelectedMapIds = BOSS_MAP_OPTIONS.map((m) => m.id);
+        }
+        saveBossSelectedMaps();
+        renderFarmBossMapsList();
+      });
+    }
     $("btn-boss-acc-all").addEventListener("click", () => {
       const online = (appState?.statuses || []).filter((s) => s.connected);
       if (bossSelectedAccIds.size === online.length) bossSelectedAccIds.clear();
@@ -11308,7 +11409,11 @@
         toast("🔒 Chức năng Farm Boss chỉ dành cho Key Premium!", "err");
         return;
       }
-      const mapId = $("farm-boss-map").value;
+      const mapIds = bossSelectedMapIds.filter((id) => BOSS_MAP_OPTIONS.some((m) => m.id === id));
+      if (mapIds.length === 0) {
+        toast("Hãy chọn ít nhất 1 bản đồ Farm Boss!", "err");
+        return;
+      }
       const parseNum = (id, def) => {
         const v = parseFloat(String($(id).value).trim().replace(",", "."));
         return Number.isFinite(v) ? v : def;
@@ -11337,9 +11442,15 @@
           skill_cooldown_secs: parseNum("farm-skill-cd", 12),
           skill_range: parseNum("farm-skill-range", 12),
         });
-        const res = await apiPost("/api/farm/boss/start", { ids, map_id: mapId });
+        const res = await apiPost("/api/farm/boss/start", { ids, map_id: mapIds[0], map_ids: mapIds });
         setToggleBtnState(btn, true, "👹 Bắt đầu Farm Boss", "⏹ Đang Farm Boss • Bấm để dừng");
-        toast(`Đã bắt đầu Farm Boss ${mapId.toUpperCase()} cho ${res.count} tài khoản!`, "ok");
+        const label = mapIds.map((m) => m.toUpperCase()).join(" → ");
+        toast(
+          mapIds.length > 1
+            ? `Đã bắt đầu Farm xoay vòng ${label} cho ${res.count} tài khoản!`
+            : `Đã bắt đầu Farm Boss ${label} cho ${res.count} tài khoản!`,
+          "ok"
+        );
       } catch (err) { toast(err.message, "err"); }
     });
     $("form-farm").addEventListener("submit", async (e) => {
@@ -11917,8 +12028,9 @@
       if (bossLockBadge) bossLockBadge.style.display = allowBossFarm ? "none" : "inline";
       const bossBox = $("farm-boss-box");
       if (bossBox) bossBox.style.opacity = allowBossFarm ? "1" : "0.6";
-      const bossMapSel = $("farm-boss-map");
-      if (bossMapSel) bossMapSel.disabled = !allowBossFarm;
+      const bossMapsAllBtn = $("btn-boss-maps-all");
+      if (bossMapsAllBtn) bossMapsAllBtn.disabled = !allowBossFarm;
+      renderFarmBossMapsList();
       const bossChaseChk = $("farm-boss-chase");
       if (bossChaseChk) bossChaseChk.disabled = !allowBossFarm;
       const bossChaseRange = $("farm-boss-chase-range");
