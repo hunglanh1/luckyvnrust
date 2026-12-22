@@ -6500,9 +6500,16 @@ fn is_closed_bottom_trapdoor(st: azalea::block::BlockState) -> bool {
     }
 }
 
+fn is_extinguished_campfire(st: azalea::block::BlockState) -> bool {
+    matches!(
+        BlockKind::from(st),
+        BlockKind::Campfire | BlockKind::SoulCampfire
+    ) && !format!("{st:?}").contains("lit: true")
+}
+
 fn is_dungeon_walkable_feet_state(st: azalea::block::BlockState) -> bool {
     use azalea::physics::collision::BlockWithShape;
-    if is_closed_bottom_trapdoor(st) {
+    if is_closed_bottom_trapdoor(st) || is_extinguished_campfire(st) {
         return true;
     }
     if BlockKind::from(st) == BlockKind::Snow && !st.is_collision_shape_full() {
@@ -6540,14 +6547,14 @@ fn is_dungeon_floor_standable(
 ) -> bool {
     use azalea::physics::collision::BlockWithShape;
     // Fast bitset path: full/solid blocks (grass, stone, logs, top slabs) are ALWAYS standable floors
-    // and NEVER bottom trapdoors or partial snow layers!
+    // and NEVER bottom trapdoors, extinguished campfires, or partial snow layers!
     if world.is_block_solid(rel) {
         return true;
     }
     let st = world.get_block_state(rel);
-    // Closed bottom trapdoors (0.1875m) & non-full snow layers have their true standing node at `rel` itself,
-    // NEVER `rel.up(1)` (which would create phantom floating mid-air nodes 1 block above snow/trapdoors).
-    if is_closed_bottom_trapdoor(st) {
+    // Closed bottom trapdoors (0.1875m), extinguished campfires (0.4375m) & non-full snow layers have
+    // their true standing node at `rel` itself, NEVER `rel.up(1)` (which creates phantom floating nodes).
+    if is_closed_bottom_trapdoor(st) || is_extinguished_campfire(st) {
         return false;
     }
     if BlockKind::from(st) == BlockKind::Snow && !st.is_collision_shape_full() {
@@ -6573,6 +6580,9 @@ fn is_dungeon_node_standable(
     if is_closed_bottom_trapdoor(st) {
         return true;
     }
+    if is_extinguished_campfire(st) {
+        return world.is_block_passable(node.up(2));
+    }
     if !is_dungeon_walkable_feet_state(st) {
         return false;
     }
@@ -6581,26 +6591,38 @@ fn is_dungeon_node_standable(
 
 fn execute_dungeon_walk_move(mut ctx: azalea::pathfinder::moves::ExecuteCtx) {
     let center = ctx.target.center();
-    ctx.look_at(center);
+    let horiz =
+        ((ctx.position.x - center.x).powi(2) + (ctx.position.z - center.z).powi(2)).sqrt();
     ctx.jump_if_in_water();
-    if ctx.target.y < ctx.start.y {
-        // Walk steadily when stepping down onto lower bridge tiles / ledges to avoid overshooting off the edge
-        ctx.walk(WalkDirection::Forward);
+    if horiz <= 0.14 {
+        // Brake cleanly at node center so Azalea's last-node `extra_check` (<0.20m predicted offset)
+        // passes immediately instead of sprint-overshooting into a 180-degree pinwheel spin.
+        ctx.walk(WalkDirection::None);
     } else {
-        ctx.sprint(SprintDirection::Forward);
+        ctx.look_at(center);
+        if horiz <= 0.65 || ctx.target.y < ctx.start.y {
+            // Walk steadily when nearing node center or stepping down onto lower bridge tiles/campfires
+            ctx.walk(WalkDirection::Forward);
+        } else {
+            ctx.sprint(SprintDirection::Forward);
+        }
     }
-    if ctx.physics.horizontal_collision && ctx.physics.on_ground() {
+    if ctx.physics.horizontal_collision && ctx.physics.on_ground() && horiz > 0.14 {
         ctx.jump();
     }
 }
 
 fn execute_dungeon_ascend_move(mut ctx: azalea::pathfinder::moves::ExecuteCtx) {
     let center = ctx.target.center();
-    ctx.look_at(center);
-    ctx.walk(WalkDirection::Forward);
-    ctx.jump_if_in_water();
     let horiz =
         ((ctx.position.x - center.x).powi(2) + (ctx.position.z - center.z).powi(2)).sqrt();
+    ctx.jump_if_in_water();
+    if horiz <= 0.14 && ctx.position.y >= ctx.target.y as f64 - 0.15 {
+        ctx.walk(WalkDirection::None);
+        return;
+    }
+    ctx.look_at(center);
+    ctx.walk(WalkDirection::Forward);
     if ctx.physics.on_ground()
         && ctx.position.y < ctx.target.y as f64 - 0.15
         && (horiz <= 1.35 || ctx.physics.horizontal_collision)
@@ -6637,18 +6659,24 @@ fn dungeon_noel_move(
     azalea::pathfinder::moves::basic::basic_move(ctx, pos);
 
     // Fast-path filter: only inspect `get_block_state(t.down(1))` when `t.down(1)` is NOT a solid block
-    // (solid blocks like grass/stone/logs/top slabs are never bottom trapdoors).
+    // (solid blocks like grass/stone/logs/top slabs are never bottom trapdoors or campfires).
+    // Also route all flat moves through `execute_dungeon_walk_move` so final-node braking prevents pinwheel spin.
     {
         let world = ctx.world;
         let mut write_idx = edges_before;
         for read_idx in edges_before..ctx.edges.len() {
             let t = ctx.edges[read_idx].movement.target;
             let below = t.down(1);
-            let bogus_above_bottom_trapdoor = !world.is_block_solid(below)
-                && is_closed_bottom_trapdoor(world.get_block_state(below));
-            if !bogus_above_bottom_trapdoor {
+            let bogus_above_low_tile = !world.is_block_solid(below) && {
+                let bs = world.get_block_state(below);
+                is_closed_bottom_trapdoor(bs) || is_extinguished_campfire(bs)
+            };
+            if !bogus_above_low_tile {
                 if write_idx != read_idx {
                     ctx.edges.swap(write_idx, read_idx);
+                }
+                if ctx.edges[write_idx].movement.target.y == pos.y {
+                    ctx.edges[write_idx].movement.data.execute = &execute_dungeon_walk_move;
                 }
                 write_idx += 1;
             }
@@ -18242,7 +18270,16 @@ fn dungeon_travel_self_defense(
                     skill_target.pos.y + 0.95,
                     skill_target.pos.z,
                 );
+                // Preserve travel heading so aiming a sideways sword skill never yanks the bot off a bridge
+                let prev_look = {
+                    let ecs = bot.ecs.lock();
+                    ecs.get::<LookDirection>(bot.entity)
+                        .map(|d| (d.y_rot(), d.x_rot()))
+                };
                 right_click_held_item_at(bot, Some(torso));
+                if let Some((yaw, pitch)) = prev_look {
+                    let _ = bot.set_direction(yaw, pitch);
+                }
                 *last_skill_at = Instant::now();
             }
         }
@@ -18291,11 +18328,16 @@ fn dungeon_probe_safe_step(
                 continue;
             }
             let floor_ok = is_closed_bottom_trapdoor(st_feet)
+                || (is_extinguished_campfire(st_feet)
+                    && guard
+                        .get_block_state(BlockPos::new(bx, y + 2, bz))
+                        .is_some_and(is_dry_passable_state))
                 || guard.get_block_state(BlockPos::new(bx, y - 1, bz)).is_some_and(|sb| {
                     azalea::pathfinder::world::is_block_state_standable(sb)
                         || sb.is_collision_shape_full()
                         || BlockKind::from(sb) == BlockKind::Snow
                         || is_closed_bottom_trapdoor(sb)
+                        || is_extinguished_campfire(sb)
                 });
             if floor_ok {
                 return Some(y);
