@@ -9811,7 +9811,7 @@
             const m = BOSS_MAP_OPTIONS.find((x) => x.id === id);
             return m ? m.short : id.toUpperCase();
           }).join(" → ");
-          hint.textContent = `Xoay vòng ${bossSelectedMapIds.length} Boss • ${seq} → lặp lại liên tục`;
+          hint.textContent = `Xoay vòng ${bossSelectedMapIds.length} Boss • ${seq} • đánh xong đợi còn 1 phút rồi đổi Boss`;
           hint.style.color = "var(--gold-light)";
         }
       }
