@@ -4940,6 +4940,13 @@
           </div>
         </div>
 
+        <div class="toggle-box">
+          <label class="check-row" for="farm-move-attack-players">
+            <input id="farm-move-attack-players" type="checkbox" />
+            🏃 Vừa di chuyển vừa đánh người + xài skill
+          </label>
+        </div>
+
         <div class="field" id="farm-chase-range-wrap" style="display:none;">
           <label for="farm-chase-range">Tầm đuổi Farm Quái</label>
           <input id="farm-chase-range" class="input input-mono" type="text" inputmode="decimal" value="12" />
@@ -9734,15 +9741,16 @@
       } else if (skillChk) {
         skillChk.disabled = false;
       }
-      if ($("farm-target-mode").value === "players_only" && $("farm-attack-players")) {
+      const movePvpOn = Boolean($("farm-move-attack-players") && $("farm-move-attack-players").checked);
+      if (($("farm-target-mode").value === "players_only" || movePvpOn) && $("farm-attack-players")) {
         $("farm-attack-players").checked = true;
       }
       if ($("farm-ignore-own-wrap")) {
-        const showIgnoreOwn = ($("farm-attack-players") && $("farm-attack-players").checked) || $("farm-target-mode").value === "players_only";
+        const showIgnoreOwn = ($("farm-attack-players") && $("farm-attack-players").checked) || movePvpOn || $("farm-target-mode").value === "players_only";
         $("farm-ignore-own-wrap").style.display = showIgnoreOwn ? "" : "none";
       }
       $("farm-filter-wrap").style.display = $("farm-target-mode").value === "custom" ? "flex" : "none";
-      $("farm-chase-range-wrap").style.display = $("farm-chase").checked ? "flex" : "none";
+      $("farm-chase-range-wrap").style.display = ($("farm-chase").checked || movePvpOn) ? "flex" : "none";
       if ($("farm-boss-chase-range-wrap") && $("farm-boss-chase")) {
         $("farm-boss-chase-range-wrap").style.display = $("farm-boss-chase").checked ? "flex" : "none";
       }
@@ -9896,7 +9904,8 @@
       $("farm-priority").value = f.priority || "nearest";
       $("farm-max-targets").value = f.max_targets_per_tick ?? 1;
       $("farm-target-filter").value = f.target_filter || "";
-      if ($("farm-attack-players")) $("farm-attack-players").checked = Boolean(f.attack_players) || f.target_mode === "players_only";
+      if ($("farm-attack-players")) $("farm-attack-players").checked = Boolean(f.attack_players) || Boolean(f.move_while_attacking_players) || f.target_mode === "players_only";
+      if ($("farm-move-attack-players")) $("farm-move-attack-players").checked = Boolean(f.move_while_attacking_players);
       if ($("farm-ignore-own")) $("farm-ignore-own").checked = f.ignore_own_accounts !== false;
       $("farm-auto-weapon").checked = f.auto_equip_weapon !== false;
       $("farm-cooldown").checked = f.use_attack_cooldown !== false;
@@ -11270,6 +11279,7 @@
           target_mode: f.target_mode || "all_mobs",
           target_filter: f.target_filter || "",
           attack_players: Boolean(f.attack_players),
+          move_while_attacking_players: Boolean(f.move_while_attacking_players),
           ignore_own_accounts: f.ignore_own_accounts !== false,
           max_targets_per_tick: f.max_targets_per_tick ?? 1,
           priority: f.priority || "nearest",
@@ -11361,6 +11371,14 @@
     $("btn-open-farm").addEventListener("click", openFarmModal);
     $("farm-target-mode").addEventListener("change", syncFarmModalFields);
     if ($("farm-attack-players")) $("farm-attack-players").addEventListener("change", syncFarmModalFields);
+    if ($("farm-move-attack-players")) {
+      $("farm-move-attack-players").addEventListener("change", () => {
+        if ($("farm-move-attack-players").checked && isFeatureAllowed("auto_skill") && $("farm-auto-skill")) {
+          $("farm-auto-skill").checked = true;
+        }
+        syncFarmModalFields();
+      });
+    }
     $("farm-chase").addEventListener("change", syncFarmModalFields);
     if ($("farm-boss-chase")) $("farm-boss-chase").addEventListener("change", syncFarmModalFields);
     $("farm-auto-skill").addEventListener("change", syncFarmModalFields);
@@ -11428,7 +11446,8 @@
           look_at_target: $("farm-look").checked,
           target_mode: $("farm-target-mode").value,
           target_filter: $("farm-target-filter").value.trim(),
-          attack_players: ($("farm-attack-players") ? $("farm-attack-players").checked : false) || $("farm-target-mode").value === "players_only",
+          attack_players: ($("farm-attack-players") ? $("farm-attack-players").checked : false) || ($("farm-move-attack-players") ? $("farm-move-attack-players").checked : false) || $("farm-target-mode").value === "players_only",
+          move_while_attacking_players: $("farm-move-attack-players") ? $("farm-move-attack-players").checked : false,
           ignore_own_accounts: $("farm-ignore-own") ? $("farm-ignore-own").checked : true,
           max_targets_per_tick: parseInt($("farm-max-targets").value, 10) || 1,
           priority: $("farm-priority").value,
@@ -11467,7 +11486,8 @@
         look_at_target: $("farm-look").checked,
         target_mode: $("farm-target-mode").value,
         target_filter: $("farm-target-filter").value.trim(),
-        attack_players: ($("farm-attack-players") ? $("farm-attack-players").checked : false) || $("farm-target-mode").value === "players_only",
+        attack_players: ($("farm-attack-players") ? $("farm-attack-players").checked : false) || ($("farm-move-attack-players") ? $("farm-move-attack-players").checked : false) || $("farm-target-mode").value === "players_only",
+        move_while_attacking_players: $("farm-move-attack-players") ? $("farm-move-attack-players").checked : false,
         ignore_own_accounts: $("farm-ignore-own") ? $("farm-ignore-own").checked : true,
         max_targets_per_tick: parseInt($("farm-max-targets").value, 10) || 1,
         priority: $("farm-priority").value,
