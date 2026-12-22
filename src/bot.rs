@@ -6574,6 +6574,7 @@ fn dungeon_noel_move(
     ctx: &mut azalea::pathfinder::moves::PathfinderCtx,
     pos: azalea::pathfinder::rel_block_pos::RelBlockPos,
 ) {
+    let edges_before = ctx.edges.len();
     azalea::pathfinder::moves::default_move(ctx, pos);
 
     const CARDINALS: [(i16, i16); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)];
@@ -6675,6 +6676,24 @@ fn dungeon_noel_move(
                 cost: azalea::pathfinder::costs::SPRINT_ONE_BLOCK_COST * std::f32::consts::SQRT_2
                     + 0.2,
             });
+        }
+    }
+
+    // 5. Mild cliff-rim penalty so Baritone prefers walking inside safe meadows/paths
+    //    instead of hugging 1-block-wide cliff ledges overlooking deep drops (still crosses narrow bridges).
+    let world = ctx.world;
+    for edge in &mut ctx.edges[edges_before..] {
+        let t = edge.movement.target;
+        let near_cliff = CARDINALS.iter().any(|&(cx, cz)| {
+            let adj = t + azalea::pathfinder::rel_block_pos::RelBlockPos::new(cx, 0, cz);
+            world.is_block_passable(adj)
+                && world.is_block_passable(adj.down(1))
+                && world.is_block_passable(adj.down(2))
+                && world.is_block_passable(adj.down(3))
+                && world.is_block_passable(adj.down(4))
+        });
+        if near_cliff {
+            edge.cost += 1.8;
         }
     }
 }
@@ -16861,7 +16880,7 @@ async fn run_boss_farm_flow(
 
 const NOEL_STAGE_ANCHORS: [(u8, Coord, bool); 9] = [
     (1, Coord { x: 2028.4, y: 61.0, z: 14054.6 }, false),
-    (2, Coord { x: 2065.622, y: 60.0, z: 14112.3 }, false),
+    (2, Coord { x: 2061.822, y: 60.0, z: 14108.62 }, false),
     (3, Coord { x: 2030.44, y: 56.0, z: 14164.251 }, false),
     (4, Coord { x: 2073.565, y: 58.0, z: 14222.098 }, false),
     (5, Coord { x: 2138.132, y: 56.0, z: 14266.502 }, false),
@@ -17792,7 +17811,7 @@ async fn navigate_dungeon_stage(
 
     let target_vec = dest.to_vec3();
     let raw_target_block = dest.to_block_pos();
-    let target_block = {
+    let resolve_target_block = || {
         use azalea::physics::collision::BlockWithShape;
         let w = bot.world();
         let g = w.read();
@@ -17804,6 +17823,7 @@ async fn navigate_dungeon_stage(
             raw_target_block
         }
     };
+    let target_block = resolve_target_block();
     let acc_meta = manager.get_account(&runner.account_id);
 
     // Wait briefly (up to 1.2s) for chunks along the bridge toward `dest` to stream in
@@ -17882,18 +17902,19 @@ async fn navigate_dungeon_stage(
             return true;
         }
 
-        // Launch clean Baritone path strictly toward `dest` (NEVER 36m sideways off bridges!)
+        // Launch clean Baritone path strictly toward `dest` (re-check live target block once chunks stream in)
+        let live_target_block = resolve_target_block();
         match recovery_mode {
             0 => {
-                bot.start_goto_with_opts(BlockPosGoal(target_block), make_opts(2, 10));
+                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(3, 12));
             }
             1 => {
-                bot.start_goto_with_opts(BlockPosGoal(target_block), make_opts(3, 14));
+                bot.start_goto_with_opts(BlockPosGoal(live_target_block), make_opts(4, 16));
             }
             2 => {
                 bot.start_goto_with_opts(
-                    RadiusGoal::new(target_vec, arrival_radius.max(2.2) as f32),
-                    make_opts(2, 12),
+                    RadiusGoal::new(target_vec, arrival_radius.max(1.8) as f32),
+                    make_opts(3, 14),
                 );
             }
             _ => {
@@ -17973,8 +17994,8 @@ async fn navigate_dungeon_stage(
             if bot.is_goto_target_reached() && leg_start.elapsed() >= Duration::from_millis(450) {
                 break;
             }
-            let stall_limit = if recovery_mode == 1 || recovery_mode == 2 {
-                Duration::from_secs(15)
+            let stall_limit = if recovery_mode <= 2 {
+                Duration::from_secs(12)
             } else {
                 Duration::from_secs(6)
             };
@@ -18883,7 +18904,20 @@ async fn run_noel_dungeon_flow(
     }
 
     // Calibrate per-instance (ΔX, ΔZ) offset inside `minecraft:dungeon_world`
-    // (each Noel Dungeon instance is placed on a 512/1024/2048/4096-block grid, e.g. +4096 on X!)
+    // Wait briefly if teleport position hasn't landed in Dungeon coordinates (Z > 9000) yet!
+    if just_entered_dungeon && bot.position().z < 9000.0 {
+        let pos_wait = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < pos_wait {
+            if !runner.is_session_valid(&bot, session_id) || runner.is_task_cancelled() {
+                cleanup(&manager, &runner, session_id, &bot);
+                return;
+            }
+            if bot.position().z > 9000.0 {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
     let entry_pos = bot.position();
     let (inst_dx, inst_dz) = compute_noel_instance_offset(entry_pos, just_entered_dungeon);
     let stage1_shifted = shift_noel_coord(NOEL_STAGE_ANCHORS[0].1, inst_dx, inst_dz);
@@ -18991,7 +19025,7 @@ async fn run_noel_dungeon_flow(
                 session_id,
                 stage,
                 anchor,
-                2.0,
+                1.4,
                 &label,
                 allow_high_drop,
                 false,
